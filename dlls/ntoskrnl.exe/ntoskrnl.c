@@ -38,6 +38,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 
+#ifdef __x86_64__
 C_ASSERT( offsetof(struct _EPROCESS, unique_process_id) == 0x1d0 );
 C_ASSERT( offsetof(struct _EPROCESS, active_process_links) == 0x1d8 );
 C_ASSERT( offsetof(struct _EPROCESS, create_time) == 0x1f8 );
@@ -46,6 +47,7 @@ C_ASSERT( offsetof(struct _EPROCESS, inherited_process_id) == 0x2d0 );
 C_ASSERT( offsetof(struct _EPROCESS, peb) == 0x2e0 );
 C_ASSERT( offsetof(struct _EPROCESS, wow64_process) == 0x310 );
 C_ASSERT( offsetof(struct _EPROCESS, image_name) == 0x338 );
+#endif
 
 BOOLEAN KdDebuggerEnabled = FALSE;
 BOOLEAN KdDebuggerNotPresent = TRUE;
@@ -1123,7 +1125,11 @@ __attribute__((used)) ULONG64 WINAPI wine_kdbg_copy( void *dest )
     {
         ULONG64 val = ((const ULONG64 *)&wine_kdbg)[i];
         ULONG64 key = 0x1122334455667788ULL;
+#ifdef __x86_64__
         __asm__ volatile ( ".byte 0x48, 0x33, 0xc1\n\tbswapq %%rax" : "+a"(val) : "c"(key) );
+#else
+        val = __builtin_bswap64( val ^ key );
+#endif
         ((ULONG64 *)dest)[i] = val;
     }
     return 0;
@@ -2822,10 +2828,17 @@ NTSTATUS WINAPI PsLookupProcessByProcessId( HANDLE processid, PEPROCESS *process
 /*********************************************************************
  *           PsGetProcessId    (NTOSKRNL.@)
  */
+#ifdef __x86_64__
 __attribute__((naked)) HANDLE WINAPI PsGetProcessId(PEPROCESS process)
 {
     __asm__( "movq 0x1d0(%rcx), %rax\n\tret" );
 }
+#else
+HANDLE WINAPI PsGetProcessId(PEPROCESS process)
+{
+    return (HANDLE)process->unique_process_id;
+}
+#endif
 
 /*********************************************************************
  *           PsGetProcessExitProcessCalled    (NTOSKRNL.@)
@@ -2840,18 +2853,32 @@ BOOLEAN WINAPI PsGetProcessExitProcessCalled( PEPROCESS process )
 /*********************************************************************
  *           PsGetProcessPeb    (NTOSKRNL.@)
  */
+#ifdef __x86_64__
 __attribute__((naked)) PEB *WINAPI PsGetProcessPeb(PEPROCESS process)
 {
     __asm__( "movq 0x2e0(%rcx), %rax\n\tret" );
 }
+#else
+PEB *WINAPI PsGetProcessPeb(PEPROCESS process)
+{
+    return process->peb;
+}
+#endif
 
 /*********************************************************************
  *           PsGetProcessInheritedFromUniqueProcessId  (NTOSKRNL.@)
  */
+#ifdef __x86_64__
 __attribute__((naked)) HANDLE WINAPI PsGetProcessInheritedFromUniqueProcessId( PEPROCESS process )
 {
     __asm__( "movq 0x2d0(%rcx), %rax\n\tret" );
 }
+#else
+HANDLE WINAPI PsGetProcessInheritedFromUniqueProcessId( PEPROCESS process )
+{
+    return (HANDLE)process->inherited_process_id;
+}
+#endif
 
 /*********************************************************************
  *           PsGetProcessSessionId    (NTOSKRNL.@)
@@ -2865,18 +2892,32 @@ ULONG WINAPI PsGetProcessSessionId( PEPROCESS process )
 /*********************************************************************
  *           PsGetProcessCreateTimeQuadPart    (NTOSKRNL.@)
  */
+#ifdef __x86_64__
 __attribute__((naked)) LONGLONG WINAPI PsGetProcessCreateTimeQuadPart( PEPROCESS process )
 {
     __asm__( "movq 0x1f8(%rcx), %rax\n\tret" );
 }
+#else
+LONGLONG WINAPI PsGetProcessCreateTimeQuadPart( PEPROCESS process )
+{
+    return process->create_time.QuadPart;
+}
+#endif
 
 /*********************************************************************
  *           PsGetProcessImageFileName    (NTOSKRNL.@)
  */
+#ifdef __x86_64__
 __attribute__((naked)) const char *WINAPI PsGetProcessImageFileName( PEPROCESS process )
 {
     __asm__( "leaq 0x338(%rcx), %rax\n\tret" );
 }
+#else
+const char *WINAPI PsGetProcessImageFileName( PEPROCESS process )
+{
+    return process->image_name;
+}
+#endif
 
 static void *create_thread_object( HANDLE handle )
 {
@@ -4224,6 +4265,7 @@ __attribute__((used)) static NTSTATUS WINAPI wine_psp_set_create_process_notify_
     return STATUS_SUCCESS;
 }
 
+#ifdef __x86_64__
 __attribute__((used,naked)) static void wine_psp_set_create_process_notify_routine_ex_scan(void)
 {
     __asm__( "pushq %r13\n\t"
@@ -4231,11 +4273,13 @@ __attribute__((used,naked)) static void wine_psp_set_create_process_notify_routi
              "popq %r13\n\t"
              "jmp wine_psp_set_create_process_notify_routine_ex_impl" );
 }
+#endif
 
 /***********************************************************************
  *           PsSetCreateProcessNotifyRoutineEx   (NTOSKRNL.EXE.@)
  */
 /* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+#ifdef __x86_64__
 __attribute__((naked)) NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
 {
     __asm__( "subq $0x28, %rsp\n\t"
@@ -4243,6 +4287,12 @@ __attribute__((naked)) NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREAT
              "addq $0x28, %rsp\n\t"
              "ret" );
 }
+#else
+NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
+{
+    return wine_psp_set_create_process_notify_routine_ex_impl( callback, remove );
+}
+#endif
 
 
 /***********************************************************************
@@ -4561,6 +4611,7 @@ __attribute__((used)) static NTSTATUS WINAPI wine_psp_set_load_image_notify_rout
     return STATUS_SUCCESS;
 }
 
+#ifdef __x86_64__
 __attribute__((used,naked)) static void wine_psp_set_load_image_notify_routine_scan(void)
 {
     __asm__( "pushq %rcx\n\t"
@@ -4570,11 +4621,13 @@ __attribute__((used,naked)) static void wine_psp_set_load_image_notify_routine_s
              "popq %rcx\n\t"
              "jmp wine_psp_set_load_image_notify_routine_impl" );
 }
+#endif
 
 /*****************************************************
  *           PsSetLoadImageNotifyRoutine   (NTOSKRNL.EXE.@)
  */
 /* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+#ifdef __x86_64__
 __attribute__((naked)) NTSTATUS WINAPI PsSetLoadImageNotifyRoutine(PLOAD_IMAGE_NOTIFY_ROUTINE routine)
 {
     __asm__( "subq $0x28, %rsp\n\t"
@@ -4583,11 +4636,18 @@ __attribute__((naked)) NTSTATUS WINAPI PsSetLoadImageNotifyRoutine(PLOAD_IMAGE_N
              "addq $0x28, %rsp\n\t"
              "ret" );
 }
+#else
+NTSTATUS WINAPI PsSetLoadImageNotifyRoutine(PLOAD_IMAGE_NOTIFY_ROUTINE routine)
+{
+    return wine_psp_set_load_image_notify_routine_impl( routine, 0 );
+}
+#endif
 
 /*****************************************************
  *           PsSetLoadImageNotifyRoutineEx   (NTOSKRNL.EXE.@)
  */
 /* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+#ifdef __x86_64__
 __attribute__((naked)) NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine, ULONG_PTR flags)
 {
     __asm__( "subq $0x28, %rsp\n\t"
@@ -4595,6 +4655,12 @@ __attribute__((naked)) NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE
              "addq $0x28, %rsp\n\t"
              "ret" );
 }
+#else
+NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine, ULONG_PTR flags)
+{
+    return wine_psp_set_load_image_notify_routine_impl( routine, flags );
+}
+#endif
 
 /*****************************************************
  *           IoSetThreadHardErrorMode  (NTOSKRNL.EXE.@)
@@ -5680,10 +5746,17 @@ NTSTATUS WINAPI DbgQueryDebugFilterState(ULONG component, ULONG level)
 /*********************************************************************
  *           PsGetProcessWow64Process    (NTOSKRNL.@)
  */
+#ifdef __x86_64__
 __attribute__((naked)) PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
 {
     __asm__( "movq 0x310(%rcx), %rax\n\ttestq %rax, %rax\n\tje 1f\n\tmovq (%rax), %rax\n1:\tret" );
 }
+#else
+PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
+{
+    return NULL;
+}
+#endif
 
 /*********************************************************************
  *           MmCopyMemory    (NTOSKRNL.@)
@@ -6042,10 +6115,17 @@ void WINAPI KeSignalCallDpcDone(void *barrier)
     InterlockedDecrement((LONG *)barrier);
 }
 
+#ifdef __x86_64__
 __attribute__((naked)) void * WINAPI PsGetProcessSectionBaseAddress(PEPROCESS process)
 {
     __asm__( "movq 0x2b0(%rcx), %rax\n\tret" );
 }
+#else
+void * WINAPI PsGetProcessSectionBaseAddress(PEPROCESS process)
+{
+    return process->section_base_address;
+}
+#endif
 
 void WINAPI KeStackAttachProcess(KPROCESS *process, KAPC_STATE *apc_state)
 {
