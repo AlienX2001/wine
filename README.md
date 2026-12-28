@@ -11,6 +11,30 @@ Wine is free software, released under the GNU LGPL; see the file
 LICENSE for the details.
 
 
+## PUBG LINUX COMPATIBILITY STATUS
+
+This branch contains Wine changes used to run PUBG: BATTLEGROUNDS through an
+ordinary Steam launch on Linux with the matching Proton build.
+
+This build's Wine source is at
+<https://github.com/AlienX2001/wine/tree/pubg-spawn-battleye>.
+It is based on upstream Wine commit
+`cb7dbb5605e55d05dd235666958385e3e3c8642e`.
+
+**Working status:**
+
+- PUBG launches through Steam and reaches the main menu/lobby.
+- EULA acceptance and character creation work.
+- Matchmaking reaches the spawn island with HUD, minimap, players, and countdown.
+
+**Current blocker:**
+
+- Shortly after reaching the spawn island, the game reports
+  `[25] BattlEye: Client not responding 2612.1.2 - 5E6E32`.
+- Test accounts were banned after the failure; in-match gameplay is not yet
+  usable.
+
+
 ## QUICK START
 
 From the top-level directory of the Wine source (which contains this file),
