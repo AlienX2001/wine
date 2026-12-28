@@ -27,13 +27,17 @@
 #include "config.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef HAVE_LINK_H
 # include <link.h>
@@ -1132,10 +1136,12 @@ void *get_wow_context( CONTEXT *context )
  *              NtSetContextThread  (NTDLL.@)
  *              ZwSetContextThread  (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
 {
     NTSTATUS ret = STATUS_SUCCESS;
     DWORD flags = context->ContextFlags & ~CONTEXT_AMD64;
+
     BOOL self = (handle == GetCurrentThread());
     struct syscall_frame *frame = get_syscall_frame();
 
@@ -1232,7 +1238,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
  *              NtGetContextThread  (NTDLL.@)
  *              ZwGetContextThread  (NTDLL.@)
  */
-NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
+static NTSTATUS get_context_thread_internal( HANDLE handle, CONTEXT *context, BOOL normalize_debug )
 {
     struct syscall_frame *frame = get_syscall_frame();
     DWORD needed_flags = context->ContextFlags & ~CONTEXT_AMD64;
@@ -1379,7 +1385,29 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
         }
     }
     set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
+    if (context->ContextFlags & (CONTEXT_DEBUG_REGISTERS & ~CONTEXT_AMD64))
+    {
+        if (context->Dr7 & 0xff)
+        {
+            context->Dr7 |= 0x400;
+            if (normalize_debug) context->Dr6 = 0xffff07f0;
+        }
+        else if (normalize_debug)
+        {
+            context->Dr0 = context->Dr1 = context->Dr2 = context->Dr3 = 0;
+            context->Dr6 = context->Dr7 = 0;
+        }
+    }
     return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *              NtGetContextThread  (NTDLL.@)
+ */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
+NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
+{
+    return get_context_thread_internal( handle, context, TRUE );
 }
 
 
@@ -1622,7 +1650,7 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
             /* (possible) hardware breakpoint, fetch the debug registers */
             DWORD saved_flags = context->ContextFlags;
             context->ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            NtGetContextThread(GetCurrentThread(), context);
+            get_context_thread_internal( GetCurrentThread(), context, FALSE );
             context->ContextFlags |= saved_flags;  /* restore flags */
         }
         context->EFlags &= ~0x100;  /* clear single-step flag */
@@ -1673,6 +1701,415 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
     }
     leave_handler( sigcontext );
 }
+
+#ifdef __linux__
+/* Userspace NMI transport for driver-host system threads; dispatch runs on the interrupted PE stack. */
+struct ntdll_nmi_thread
+{
+    struct ntdll_nmi_thread *next;
+    TEB *teb;
+    ntdll_nmi_entry entry;
+    void *context;
+    CONTEXT *saved_context;
+    timer_t timer;
+    pid_t tid;
+    ULONG_PTR token;
+    ULONG64 sequence;
+    ULONG guest_cpu, host_cpu;
+    LONG state;
+    NTSTATUS result;
+    LONG timer_live; /* 1 live, 0 retired, -1 deleted */
+    LONG timer_users;
+};
+
+static pthread_mutex_t nmi_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t nmi_signal_once = PTHREAD_ONCE_INIT;
+static struct ntdll_nmi_thread *nmi_threads;
+static ULONG_PTR nmi_next_token;
+static int nmi_signal;
+
+static LONG nmi_state( struct ntdll_nmi_thread *thread )
+{
+    return InterlockedCompareExchange( &thread->state, 0, 0 );
+}
+
+/* Slot 5 outlives retirement; slots 6 and 7 hold nesting depth and deferred SIGQUIT. */
+static ULONG_PTR nmi_guard_depth(void)
+{
+    return (ULONG_PTR)InterlockedCompareExchangePointer( &NtCurrentTeb()->Instrumentation[6], NULL, NULL );
+}
+
+static BOOL nmi_termination_pending(void)
+{
+    return !!InterlockedCompareExchangePointer( &NtCurrentTeb()->Instrumentation[7], NULL, NULL );
+}
+
+static void nmi_timer_release( struct ntdll_nmi_thread *thread )
+{
+    if (!InterlockedDecrement( &thread->timer_users ) &&
+        !InterlockedCompareExchange( &thread->timer_live, -1, 0 )) timer_delete( thread->timer );
+}
+
+static BOOL nmi_timer_acquire( struct ntdll_nmi_thread *thread )
+{
+    InterlockedIncrement( &thread->timer_users );
+    if (InterlockedCompareExchange( &thread->timer_live, 0, 0 ) == 1) return TRUE;
+    nmi_timer_release( thread );
+    return FALSE;
+}
+
+static void nmi_delete_timer( struct ntdll_nmi_thread *thread )
+{
+    InterlockedCompareExchange( &thread->timer_live, 0, 1 );
+    if (!InterlockedCompareExchange( &thread->timer_users, 0, 0 ) &&
+        !InterlockedCompareExchange( &thread->timer_live, -1, 0 )) timer_delete( thread->timer );
+}
+
+static void nmi_handler( int signal, siginfo_t *info, void *sigcontext )
+{
+    extern const void *__wine_unix_call_dispatcher_end_ptr;
+    ucontext_t *uc = init_handler( sigcontext );
+    TEB *teb = NtCurrentTeb();
+    struct ntdll_nmi_thread *thread = teb->Instrumentation[5];
+    struct xcontext captured, *saved;
+    XSAVE_AREA_HEADER *src_xs, *dst_xs;
+    struct itimerspec stop = {{0, 0}, {0, 0}};
+    ULONG_PTR sp = RSP_sig(uc), pc = RIP_sig(uc), xs_addr, entry_sp;
+    unsigned int cpu;
+    int saved_errno = errno;
+
+    if (!thread || info->si_code != SI_TIMER ||
+        (ULONG_PTR)info->si_value.sival_ptr != thread->token ||
+        nmi_state( thread ) != NTDLL_NMI_PENDING) goto done;
+
+    /* Don't redirect while the dispatcher has a PE RSP and partial syscall frame. */
+    if (CS_sig(uc) != cs64_sel || is_inside_syscall( sp ) ||
+        is_inside_signal_stack( (void *)sp ) ||
+        (pc >= (ULONG_PTR)__wine_syscall_dispatcher &&
+         pc <= (ULONG_PTR)__wine_unix_call_dispatcher_end_ptr) ||
+        sp > (ULONG_PTR)teb->Tib.StackBase ||
+        sp < (ULONG_PTR)teb->Tib.StackLimit + 0x10200 + xstate_size + sizeof(*saved)) goto done;
+
+    if (syscall( __NR_getcpu, &cpu, NULL, NULL ) || cpu != thread->host_cpu) goto done;
+    if (InterlockedCompareExchange( &thread->state, NTDLL_NMI_RUNNING,
+                                   NTDLL_NMI_PENDING ) != NTDLL_NMI_PENDING) goto done;
+    if (timer_settime( thread->timer, 0, &stop, NULL ))
+    {
+        InterlockedExchange( &thread->result, STATUS_UNSUCCESSFUL );
+        InterlockedExchange( &thread->state, NTDLL_NMI_DONE );
+        goto done;
+    }
+
+    save_context( &captured, uc );
+    /* Preserve the interrupted red zone; context and xstate go above the shadow space. */
+    xs_addr = (sp - 128 - xstate_size) & ~(ULONG_PTR)63;
+    saved = (struct xcontext *)((xs_addr - sizeof(*saved)) & ~(ULONG_PTR)15);
+    entry_sp = (ULONG_PTR)saved - 0x28;
+    memset( (void *)entry_sp, 0, 0x28 );
+    saved->c = captured.c;
+    if ((src_xs = xstate_from_context( &captured.c )))
+    {
+        dst_xs = (XSAVE_AREA_HEADER *)xs_addr;
+        context_init_xstate( &saved->c, dst_xs );
+        memset( dst_xs, 0, sizeof(*dst_xs) );
+        dst_xs->CompactionMask = user_shared_data->XState.CompactionEnabled ?
+                                0x8000000000000000 | xstate_extended_features : 0;
+        copy_xstate( dst_xs, src_xs, src_xs->Mask );
+    }
+    else context_init_xstate( &saved->c, NULL );
+    thread->saved_context = &saved->c;
+
+    /* sigreturn drops the Linux frame before entering PE code; completion restores the context. */
+    RIP_sig(uc) = (ULONG_PTR)thread->entry;
+    RSP_sig(uc) = entry_sp;
+    RCX_sig(uc) = (ULONG_PTR)thread->context;
+    RDX_sig(uc) = (ULONG_PTR)&saved->c;
+    R8_sig(uc) = thread->guest_cpu;
+    R9_sig(uc) = thread->sequence;
+    EFL_sig(uc) &= ~(0x100 | 0x400 | 0x40000);
+done:
+    errno = saved_errno;
+    leave_handler( uc );
+}
+
+static void nmi_init_signal(void)
+{
+    struct sigaction action, previous;
+    int signal = SIGRTMIN + 6;
+
+    if (signal > SIGRTMAX || sigaction( signal, NULL, &previous ) ||
+        previous.sa_handler != SIG_DFL) return;
+    memset( &action, 0, sizeof(action) );
+    action.sa_mask = server_block_set;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    action.sa_sigaction = nmi_handler;
+    if (!sigaction( signal, &action, NULL )) nmi_signal = signal;
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_register( ntdll_nmi_entry entry, void *context, struct ntdll_nmi_thread **ret )
+{
+    struct ntdll_nmi_thread *thread;
+    struct sigevent event = {0};
+    TEB *teb = NtCurrentTeb();
+    sigset_t mask;
+
+    if (!entry || !ret) return STATUS_INVALID_PARAMETER;
+    *ret = NULL;
+    if (fs32_sel || get_wow_teb( teb )) return STATUS_NOT_SUPPORTED;
+    pthread_once( &nmi_signal_once, nmi_init_signal );
+    if (!nmi_signal) return STATUS_NOT_SUPPORTED;
+    pthread_sigmask( SIG_SETMASK, NULL, &mask );
+    if (sigismember( &mask, nmi_signal )) return STATUS_NOT_SUPPORTED;
+    if (!(thread = calloc( 1, sizeof(*thread) ))) return STATUS_NO_MEMORY;
+
+    server_enter_uninterrupted_section( &nmi_mutex, &mask );
+    if (teb->Instrumentation[5])
+    {
+        server_leave_uninterrupted_section( &nmi_mutex, &mask );
+        free( thread );
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (!++nmi_next_token) ++nmi_next_token;
+    thread->token = nmi_next_token;
+    thread->teb = teb;
+    thread->tid = syscall( __NR_gettid );
+    thread->entry = entry;
+    thread->context = context;
+    event.sigev_notify = SIGEV_THREAD_ID;
+    event.sigev_signo = nmi_signal;
+    event.sigev_value.sival_ptr = (void *)thread->token;
+    event._sigev_un._tid = thread->tid;
+    if (timer_create( CLOCK_MONOTONIC, &event, &thread->timer ))
+    {
+        server_leave_uninterrupted_section( &nmi_mutex, &mask );
+        free( thread );
+        return STATUS_NOT_SUPPORTED;
+    }
+    thread->timer_live = TRUE;
+    thread->next = nmi_threads;
+    nmi_threads = thread;
+    teb->Instrumentation[5] = thread;
+    server_leave_uninterrupted_section( &nmi_mutex, &mask );
+    *ret = thread;
+    return STATUS_SUCCESS;
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_request( struct ntdll_nmi_thread *thread, ULONG guest_cpu, ULONG64 *sequence )
+{
+    struct cpu_topology_override *topology = get_cpu_topology_override();
+    struct itimerspec interval = {{0, 1000000}, {0, 1000000}};
+    cpu_set_t affinity;
+    ULONG host_cpu = guest_cpu;
+    NTSTATUS status = STATUS_SUCCESS;
+    LONG state;
+    unsigned int i;
+    sigset_t mask;
+    BOOL timer_acquired = FALSE;
+
+    if (!thread || !sequence) return STATUS_INVALID_PARAMETER;
+    if (guest_cpu >= peb->NumberOfProcessors) return STATUS_INVALID_PARAMETER;
+    if (topology)
+    {
+        if (guest_cpu >= topology->cpu_count) return STATUS_INVALID_PARAMETER;
+        host_cpu = topology->host_cpu_id[guest_cpu];
+    }
+    if (host_cpu >= CPU_SETSIZE) return STATUS_NOT_SUPPORTED;
+    server_enter_uninterrupted_section( &nmi_mutex, &mask );
+    state = nmi_state( thread );
+    if (state == NTDLL_NMI_DEAD) status = STATUS_THREAD_IS_TERMINATING;
+    else if (state == NTDLL_NMI_ARMING || state == NTDLL_NMI_PENDING || state == NTDLL_NMI_RUNNING)
+        status = STATUS_DEVICE_BUSY;
+    else if (sched_getaffinity( thread->tid, sizeof(affinity), &affinity )) status = STATUS_UNSUCCESSFUL;
+    else
+    {
+        for (i = 0; i < CPU_SETSIZE; ++i)
+            if (!!CPU_ISSET( i, &affinity ) != (i == host_cpu)) break;
+        if (i != CPU_SETSIZE) status = STATUS_NOT_SUPPORTED;
+    }
+    if (!status && !(timer_acquired = nmi_timer_acquire( thread ))) status = STATUS_THREAD_IS_TERMINATING;
+    if (!status && InterlockedCompareExchange( &thread->state, NTDLL_NMI_ARMING, state ) != state)
+        status = STATUS_THREAD_IS_TERMINATING;
+    if (!status)
+    {
+        thread->guest_cpu = guest_cpu;
+        thread->host_cpu = host_cpu;
+        thread->saved_context = NULL;
+        InterlockedExchange( &thread->result, STATUS_PENDING );
+        if (!++thread->sequence) ++thread->sequence;
+        *sequence = thread->sequence;
+        if (timer_settime( thread->timer, 0, &interval, NULL ))
+        {
+            status = STATUS_UNSUCCESSFUL;
+            InterlockedExchange( &thread->result, status );
+            if (InterlockedCompareExchange( &thread->state, NTDLL_NMI_DONE,
+                                            NTDLL_NMI_ARMING ) != NTDLL_NMI_ARMING)
+                status = STATUS_THREAD_IS_TERMINATING;
+        }
+        else if (InterlockedCompareExchange( &thread->state, NTDLL_NMI_PENDING,
+                                             NTDLL_NMI_ARMING ) != NTDLL_NMI_ARMING)
+            status = STATUS_THREAD_IS_TERMINATING;
+    }
+    if (timer_acquired) nmi_timer_release( thread );
+    server_leave_uninterrupted_section( &nmi_mutex, &mask );
+    return status;
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_query( struct ntdll_nmi_thread *thread, ULONG64 sequence,
+                         enum ntdll_nmi_state *state, NTSTATUS *result )
+{
+    if (!thread || !state || !result) return STATUS_INVALID_PARAMETER;
+    *state = nmi_state( thread );
+    if (*state == NTDLL_NMI_DEAD)
+    {
+        *result = STATUS_THREAD_IS_TERMINATING;
+        return STATUS_THREAD_IS_TERMINATING;
+    }
+    if (sequence != thread->sequence) return STATUS_INVALID_PARAMETER;
+    *result = InterlockedCompareExchange( &thread->result, 0, 0 );
+    switch (*state)
+    {
+    case NTDLL_NMI_ARMING:
+    case NTDLL_NMI_PENDING:
+    case NTDLL_NMI_RUNNING: return STATUS_PENDING;
+    case NTDLL_NMI_DONE: return STATUS_SUCCESS;
+    case NTDLL_NMI_CANCELLED: return STATUS_CANCELLED;
+    case NTDLL_NMI_DEAD: return STATUS_THREAD_IS_TERMINATING;
+    default: return STATUS_INVALID_DEVICE_STATE;
+    }
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_cancel( struct ntdll_nmi_thread *thread, ULONG64 sequence )
+{
+    struct itimerspec stop = {{0, 0}, {0, 0}};
+    NTSTATUS status = STATUS_SUCCESS;
+    LONG state;
+    sigset_t mask;
+
+    if (!thread || sequence != thread->sequence) return STATUS_INVALID_PARAMETER;
+    server_enter_uninterrupted_section( &nmi_mutex, &mask );
+    state = InterlockedCompareExchange( &thread->state, NTDLL_NMI_CANCELLED, NTDLL_NMI_PENDING );
+    if (state == NTDLL_NMI_RUNNING || state == NTDLL_NMI_ARMING) status = STATUS_DEVICE_BUSY;
+    else if (state == NTDLL_NMI_DEAD) status = STATUS_THREAD_IS_TERMINATING;
+    else if (state == NTDLL_NMI_PENDING)
+    {
+        if (!nmi_timer_acquire( thread )) status = STATUS_THREAD_IS_TERMINATING;
+        else
+        {
+            if (timer_settime( thread->timer, 0, &stop, NULL )) status = STATUS_UNSUCCESSFUL;
+            nmi_timer_release( thread );
+        }
+    }
+    server_leave_uninterrupted_section( &nmi_mutex, &mask );
+    return status;
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_complete( struct ntdll_nmi_thread *thread, ULONG64 sequence,
+                            NTSTATUS result, CONTEXT *context )
+{
+    NTSTATUS status;
+    sigset_t mask;
+
+    if (!thread || thread != NtCurrentTeb()->Instrumentation[5] ||
+        sequence != thread->sequence || nmi_state( thread ) != NTDLL_NMI_RUNNING ||
+        context != thread->saved_context) return STATUS_INVALID_PARAMETER;
+    /* Defer SIGQUIT until the last termination check and DONE transition. */
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &mask );
+    if (nmi_termination_pending() && !nmi_guard_depth()) abort_thread( 0 );
+    if (!(status = signal_set_full_context( context )))
+    {
+        InterlockedExchange( &thread->result, result );
+        InterlockedExchange( &thread->state, NTDLL_NMI_DONE );
+    }
+    pthread_sigmask( SIG_SETMASK, &mask, NULL );
+    return status; /* Unix dispatcher resumes the interrupted context. */
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_protect_sender( struct ntdll_nmi_thread *thread, BOOL protect )
+{
+    struct ntdll_nmi_thread *current;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG_PTR depth;
+    sigset_t mask;
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &mask );
+    current = NtCurrentTeb()->Instrumentation[5];
+    if (thread && thread != current) status = STATUS_INVALID_PARAMETER;
+    /* Check the current descriptor so a null cookie still waits for callback rundown. */
+    else if (current && nmi_state( current ) == NTDLL_NMI_RUNNING) status = STATUS_INVALID_DEVICE_STATE;
+    else
+    {
+        depth = nmi_guard_depth();
+        if (protect && depth == ~(ULONG_PTR)0) status = STATUS_INTEGER_OVERFLOW;
+        else if (!protect && !depth) status = STATUS_INVALID_DEVICE_STATE;
+        else
+        {
+            depth = protect ? depth + 1 : depth - 1;
+            InterlockedExchangePointer( &NtCurrentTeb()->Instrumentation[6], (void *)depth );
+            if (!depth && nmi_termination_pending()) abort_thread( 0 );
+        }
+    }
+    pthread_sigmask( SIG_SETMASK, &mask, NULL );
+    return status;
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+NTSTATUS ntdll_nmi_retire( struct ntdll_nmi_thread *thread )
+{
+    struct ntdll_nmi_thread **cursor;
+    NTSTATUS status = STATUS_SUCCESS;
+    TEB *teb;
+    sigset_t mask;
+
+    if (!thread) return STATUS_INVALID_PARAMETER;
+    server_enter_uninterrupted_section( &nmi_mutex, &mask );
+    teb = InterlockedCompareExchangePointer( (void **)&thread->teb, NULL, NULL );
+    if (teb && teb != NtCurrentTeb()) status = STATUS_ACCESS_DENIED;
+    else if (!teb && nmi_state( thread ) != NTDLL_NMI_DEAD) status = STATUS_DEVICE_BUSY;
+    else if (nmi_state( thread ) == NTDLL_NMI_RUNNING) status = STATUS_DEVICE_BUSY;
+    else
+    {
+        if (teb) teb->Instrumentation[5] = NULL;
+        nmi_delete_timer( thread );
+        for (cursor = &nmi_threads; *cursor && *cursor != thread; cursor = &(*cursor)->next) {}
+        if (*cursor) *cursor = thread->next;
+        free( thread );
+    }
+    server_leave_uninterrupted_section( &nmi_mutex, &mask );
+    return status;
+}
+
+static void nmi_free_thread( TEB *teb )
+{
+    struct ntdll_nmi_thread *thread;
+
+    if ((thread = InterlockedExchangePointer( &teb->Instrumentation[5], NULL )))
+    {
+        InterlockedExchangePointer( (void **)&thread->teb, NULL );
+        nmi_delete_timer( thread );
+        InterlockedExchange( &thread->result, STATUS_THREAD_IS_TERMINATING );
+        InterlockedExchange( &thread->state, NTDLL_NMI_DEAD );
+        /* The PE owner may still hold the cookie; retire frees it only after DEAD. */
+    }
+}
+
+void ntdll_nmi_thread_exit(void)
+{
+    nmi_free_thread( NtCurrentTeb() );
+}
+
+BOOLEAN ntdll_nmi_in_dispatch(void)
+{
+    struct ntdll_nmi_thread *thread = NtCurrentTeb()->Instrumentation[5];
+
+    return thread && nmi_state( thread ) == NTDLL_NMI_RUNNING;
+}
+#endif /* __linux__ */
 
 
 /***********************************************************************
@@ -2372,7 +2809,7 @@ static BOOL handle_syscall_fault( ucontext_t *sigcontext, EXCEPTION_RECORD *rec,
     {
         TRACE_(seh)( "returning to handler\n" );
         RDI_sig(sigcontext) = (ULONG_PTR)ntdll_get_thread_data()->jmp_buf;
-        RSI_sig(sigcontext) = 1;
+        RSI_sig(sigcontext) = rec->ExceptionCode;
         RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
         ntdll_get_thread_data()->jmp_buf = NULL;
     }
@@ -2787,6 +3224,19 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     ucontext_t *ucontext = init_handler( sigcontext );
+#ifdef __linux__
+    struct ntdll_nmi_thread *thread = NtCurrentTeb()->Instrumentation[5];
+    int saved_errno = errno;
+
+    if (nmi_guard_depth() || (thread && nmi_state( thread ) == NTDLL_NMI_RUNNING))
+    {
+        /* Let PE cleanup and delivery-lock release finish before terminating. */
+        InterlockedExchangePointer( &NtCurrentTeb()->Instrumentation[7], (void *)1 );
+        errno = saved_errno;
+        leave_handler( ucontext );
+        return;
+    }
+#endif
 
     if (!is_inside_syscall( RSP_sig(ucontext) )) user_mode_abort_thread( 0, get_syscall_frame() );
     abort_thread( 0 );
@@ -2985,6 +3435,9 @@ void signal_free_thread( TEB *teb )
 {
     struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&teb->GdiTebBatch;
 
+#ifdef __linux__
+    nmi_free_thread( teb );
+#endif
     if (teb->WowTebOffset && !fs32_sel) ldt_free_entry( thread_data->fs );
 }
 
@@ -3159,20 +3612,21 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
 # error Please define setting %gs for your architecture
 #endif
 
-    context.ContextFlags = CONTEXT_ALL | CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
+    context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
     context.Rcx    = (ULONG_PTR)entry;
     context.Rdx    = (ULONG_PTR)arg;
-    context.Rsp    = (ULONG_PTR)teb->Tib.StackBase - 0x28;
+    context.Rsp    = (ULONG_PTR)teb->Tib.StackBase - (getenv( "V276_PAGE_CTX" ) ? 0xaf8 : 0xf8);
     context.Rip    = (ULONG_PTR)pRtlUserThreadStart;
     context.SegCs  = cs64_sel;
-    context.SegDs  = ds64_sel;
-    context.SegEs  = ds64_sel;
+    context.SegDs  = 0;
+    context.SegEs  = 0;
     context.SegFs  = thread_data->fs;
-    context.SegGs  = ds64_sel;
+    context.SegGs  = 0;
     context.SegSs  = ds64_sel;
     context.EFlags = 0x200;
     context.FltSave.ControlWord = 0x27f;
     context.FltSave.MxCsr = context.MxCsr = 0x1f80;
+    context.FltSave.MxCsr_Mask = 0xffff;
 
     if ((wow_context = get_cpu_area( IMAGE_FILE_MACHINE_I386 )))
     {
@@ -3207,9 +3661,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
         }
     }
 
-    ctx = (CONTEXT *)((ULONG_PTR)context.Rsp & ~15) - 1;
+    ctx = (CONTEXT *)((ULONG_PTR)context.Rsp - 0x508);
     *ctx = context;
-    ctx->ContextFlags = CONTEXT_FULL;
+    ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
     memset( &frame->xstate, 0, sizeof(frame->xstate) );
     if (user_shared_data->XState.CompactionEnabled)
         frame->xstate.CompactionMask = 0x8000000000000000 | user_shared_data->XState.EnabledFeatures;

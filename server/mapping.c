@@ -161,6 +161,7 @@ struct type_descr mapping_type =
 struct mapping
 {
     struct object        obj;        /* object header */
+    unsigned __int64     id;         /* stable unique mapping identity */
     mem_size_t           size;       /* mapping size */
     unsigned int         flags;      /* SEC_* flags */
     struct fd           *fd;         /* fd for mapped file */
@@ -175,6 +176,8 @@ static void mapping_dump( struct object *obj, int verbose );
 static struct fd *mapping_get_fd( struct object *obj );
 static void mapping_destroy( struct object *obj );
 static enum server_fd_type mapping_get_fd_type( struct fd *fd );
+
+static unsigned __int64 next_mapping_id = 1;
 
 static const struct object_ops mapping_ops =
 {
@@ -1086,6 +1089,7 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
     if (get_error() == STATUS_OBJECT_NAME_EXISTS)
         return mapping;  /* Nothing else to do */
 
+    mapping->id          = next_mapping_id++;
     mapping->size        = size;
     mapping->fd          = NULL;
     mapping->shared      = NULL;
@@ -1381,6 +1385,39 @@ struct mapping *create_session_mapping( struct object *root, const struct unicod
     return create_mapping( root, name, attr, size, SEC_COMMIT, 0, access, sd );
 }
 
+struct object *create_physical_memory_mapping( struct object *root,
+                                               const struct unicode_str *name,
+                                               unsigned int attr )
+{
+    static const struct
+    {
+        struct security_descriptor sd;
+        struct acl dacl;
+    } empty_dacl_sd =
+    {
+        { SE_DACL_PRESENT, 0, 0, 0, sizeof(struct acl) },
+        { ACL_REVISION, 0, sizeof(struct acl), 0, 0 }
+    };
+    struct mapping *mapping;
+
+    /* Placeholder for the physical-memory namespace: one zero page, no ordinary opens. */
+    if (!(mapping = create_mapping( root, name, attr & ~OBJ_PERMANENT,
+                                    get_page_size(), SEC_COMMIT, 0,
+                                    FILE_READ_DATA | FILE_WRITE_DATA, NULL )))
+        return NULL;
+    if (!(mapping->obj.sd = memdup( &empty_dacl_sd, sizeof(empty_dacl_sd) )))
+    {
+        release_object( mapping );
+        return NULL;
+    }
+    if (attr & OBJ_PERMANENT)
+    {
+        make_object_permanent( &mapping->obj );
+        grab_object( mapping );
+    }
+    return &mapping->obj;
+}
+
 void set_session_mapping( struct mapping *mapping )
 {
     int unix_fd = get_unix_fd( mapping->fd );
@@ -1571,6 +1608,21 @@ DECL_HANDLER(open_mapping)
                                  &mapping_ops, &name, req->attributes );
 }
 
+/* open a handle to a mapping for a kernel-mode ZwOpenSection caller */
+DECL_HANDLER(open_kernel_mapping)
+{
+    struct unicode_str name = get_req_unicode_str();
+
+    if (!is_device_manager_handle( current->process, req->manager )) return;
+
+    if (req->attributes & OBJ_FORCE_ACCESS_CHECK)
+        reply->handle = open_object( current->process, req->rootdir, req->access,
+                                     &mapping_ops, &name, req->attributes );
+    else
+        reply->handle = open_object_no_access_check( current->process, req->rootdir, req->access,
+                                                     &mapping_ops, &name, req->attributes );
+}
+
 /* get a mapping information */
 DECL_HANDLER(get_mapping_info)
 {
@@ -1615,6 +1667,15 @@ DECL_HANDLER(get_mapping_info)
 }
 
 /* get the address to use to map an image mapping */
+DECL_HANDLER(get_mapping_id)
+{
+    struct mapping *mapping;
+
+    if (!(mapping = get_mapping_obj( current->process, req->handle, 0 ))) return;
+    reply->id = mapping->id;
+    release_object( mapping );
+}
+
 DECL_HANDLER(get_image_map_address)
 {
     struct mapping *mapping;

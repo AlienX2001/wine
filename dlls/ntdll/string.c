@@ -982,8 +982,9 @@ __msvcrt_long __cdecl strtol( const char *s, char **end, int base )
     BOOL negative = FALSE, empty = TRUE;
     LONG ret = 0;
 
-    if (base < 0 || base == 1 || base > 36) return 0;
     if (end) *end = (char *)s;
+    if (!s) return 0;
+    if (base < 0 || base == 1 || base > 36) return 0;
     while (isspace(*s)) s++;
 
     if (*s == '-')
@@ -1029,8 +1030,9 @@ __msvcrt_ulong __cdecl strtoul( const char *s, char **end, int base )
     BOOL negative = FALSE, empty = TRUE;
     ULONG ret = 0;
 
-    if (base < 0 || base == 1 || base > 36) return 0;
     if (end) *end = (char *)s;
+    if (!s) return 0;
+    if (base < 0 || base == 1 || base > 36) return 0;
     while (isspace(*s)) s++;
 
     if (*s == '-')

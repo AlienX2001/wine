@@ -91,6 +91,7 @@
 #include "winioctl.h"
 #include "winternl.h"
 #include "unix_private.h"
+#include "fsync.h"
 #include "wine/list.h"
 #include "wine/debug.h"
 
@@ -1314,6 +1315,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     steamclient_setup_trampolines,
     debugstr_pc,
     unixcall_compat_wine_nt_to_unix_file_name,
+    fsync_waitqueue_wait,
 };
 
 
@@ -1413,6 +1415,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_steamclient_setup_trampolines,
     wow64_debugstr_pc,
     wow64_compat_wine_nt_to_unix_file_name,
+    wow64_fsync_waitqueue_wait,
 };
 
 #endif  /* _WIN64 */
@@ -2238,7 +2241,6 @@ BOOL simulate_writecopy;
 BOOL wine_allocs_2g_limit;
 SIZE_T kernel_stack_size = 0x100000;
 long long ram_reporting_bias;
-char *release_reserved_memory_low_bound;
 BOOL alert_simulate_sched_quantum;
 BOOL fsync_simulate_sched_quantum;
 BOOL fsync_yield_to_waiters;
@@ -2383,14 +2385,7 @@ static void hacks_init(void)
         setenv("vk_x11_strict_image_count", "true", 0);
     }
 
-#ifndef __x86_64__
-    if ((env_str = getenv( "WINE_RES_MEM_LOW_BOUND" )))
-        release_reserved_memory_low_bound = (void *)strtol( env_str, NULL, 0x10 );
-    else if (sgi && (
-                        !strcmp( sgi, "518920" )
-                    ))
-        release_reserved_memory_low_bound = (void *)0x00200000;
-#else
+#ifdef __x86_64__
     if ((env_str = getenv( "WINE_HACK_NATIVE_SYSCALLS" )) && *env_str == '1')
     {
         ERR( "Hack native syscalls.\n" );

@@ -53,12 +53,28 @@ struct _OBJECT_TYPE
 
 struct _EPROCESS
 {
-    DISPATCHER_HEADER header;
+    DISPATCHER_HEADER header;                 /* 0x000 */
+    BYTE win_pad_018[0x1d0 - 0x18];           /* 0x018 */
+    ULONG_PTR unique_process_id;              /* 0x1d0 */
+    LIST_ENTRY active_process_links;          /* 0x1d8 */
+    BYTE win_pad_1e8[0x1f8 - 0x1e8];          /* 0x1e8 */
+    LARGE_INTEGER create_time;                /* 0x1f8 */
+    BYTE win_pad_200[0x2b0 - 0x200];          /* 0x200 */
+    void *section_base_address;               /* 0x2b0 */
+    BYTE win_pad_2b8[0x2d0 - 0x2b8];          /* 0x2b8 */
+    ULONG_PTR inherited_process_id;           /* 0x2d0 */
+    BYTE win_pad_2d8[0x2e0 - 0x2d8];          /* 0x2d8 */
+    PEB *peb;                                 /* 0x2e0 */
+    BYTE win_pad_2e8[0x310 - 0x2e8];          /* 0x2e8 */
+    void *wow64_process;                      /* 0x310 */
+    BYTE win_pad_318[0x338 - 0x318];          /* 0x318 */
+    char image_name[15];                      /* 0x338 */
+    BYTE win_pad_347[0x360 - 0x347];          /* 0x347 */
     PROCESS_BASIC_INFORMATION info;
     KERNEL_USER_TIMES times;
     BOOL wow64;
+    BOOL exit_process_called;
     ULONG session_id;
-    char image_name[15];
 };
 
 struct _KTHREAD
@@ -83,6 +99,7 @@ extern POBJECT_TYPE ExSemaphoreObjectType;
 extern POBJECT_TYPE IoDeviceObjectType;
 extern POBJECT_TYPE IoDriverObjectType;
 extern POBJECT_TYPE IoFileObjectType;
+extern POBJECT_TYPE LpcPortObjectType;
 extern POBJECT_TYPE PsProcessType;
 extern POBJECT_TYPE PsThreadType;
 extern POBJECT_TYPE SeTokenObjectType;
@@ -104,6 +121,22 @@ struct wine_driver
 };
 
 void ObReferenceObject( void *obj );
+void WINAPI ObDereferenceObject( void *obj );
+
+NTSTATUS ntoskrnl_dispatch_nmi_callbacks( BOOLEAN handled, BOOLEAN *result );
+NTSTATUS ntoskrnl_nmi_thread_enter(void);
+NTSTATUS ntoskrnl_nmi_prepare(void);
+void ntoskrnl_nmi_thread_leave(void);
+void ntoskrnl_nmi_affinity_begin(void);
+void ntoskrnl_nmi_affinity_end(void);
+BOOL ntoskrnl_nmi_current_processor( ULONG *processor );
+
+#ifdef __x86_64__
+KIRQL ntoskrnl_get_current_irql(void);
+BOOL ntoskrnl_set_current_irql( ULONG_PTR value );
+void WINAPI KfRaiseIrql( KIRQL new_irql, KIRQL *old_irql );
+void WINAPI KeLowerIrql( KIRQL new_irql );
+#endif
 
 void pnp_manager_start(void);
 void pnp_manager_stop_driver( struct wine_driver *driver );

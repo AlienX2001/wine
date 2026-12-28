@@ -42,10 +42,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #ifdef HAVE_SYS_UN_H
 #include <sys/un.h>
 #endif
@@ -1561,6 +1563,156 @@ static int get_unix_tid(void)
 
 
 /***********************************************************************
+ *           startup_rendezvous
+ *
+ * Optional diagnostic rendezvous controlled by WINE_STARTUP_RENDEZVOUS_*
+ * files. Runs after the main image and ntdll are mapped, just before PE
+ * startup.
+ */
+static void startup_rendezvous(void)
+{
+#ifdef __linux__
+    const char *expected = getenv( "WINE_STARTUP_RENDEZVOUS_IMAGE" );
+    const char *event_path = getenv( "WINE_STARTUP_RENDEZVOUS_EVENT" );
+    const char *release_path = getenv( "WINE_STARTUP_RENDEZVOUS_RELEASE" );
+    const char *ack_path = getenv( "WINE_STARTUP_RENDEZVOUS_ACK" );
+    const char *timeout_text = getenv( "WINE_STARTUP_RENDEZVOUS_TIMEOUT_MS" );
+    const RTL_USER_PROCESS_PARAMETERS *params;
+    const WCHAR *image, *basename;
+    char image_name[192], temporary_path[4144], *end;
+    struct timespec event_time, ack_time, now, deadline;
+    unsigned long timeout_ms;
+    size_t expected_len, event_len, release_len, ack_len;
+    DWORD image_chars, basename_chars;
+    pid_t tid;
+    int fd, length, temporary_length;
+
+    if (!expected || !event_path || !release_path || !ack_path || !timeout_text) return;
+    expected_len = strlen( expected );
+    event_len = strlen( event_path );
+    release_len = strlen( release_path );
+    ack_len = strlen( ack_path );
+    if (!expected_len || expected_len > 63 || event_len < 2 || event_len >= 4096 ||
+        release_len < 2 || release_len >= 4096 || ack_len < 2 || ack_len >= 4096 ||
+        event_path[0] != '/' || release_path[0] != '/' || ack_path[0] != '/' ||
+        !strcmp( event_path, release_path ) || !strcmp( event_path, ack_path ) ||
+        !strcmp( release_path, ack_path )) return;
+    for (size_t i = 0; i < expected_len; ++i)
+        if (!isalnum( (unsigned char)expected[i] ) && expected[i] != '.' &&
+            expected[i] != '_' && expected[i] != '-') return;
+
+    errno = 0;
+    timeout_ms = strtoul( timeout_text, &end, 10 );
+    if (errno || end == timeout_text || *end || timeout_ms < 100 || timeout_ms > 15000) return;
+    if ((tid = get_unix_tid()) <= 0 || tid != getpid()) return;
+    if (!(params = peb->ProcessParameters) || !(image = params->ImagePathName.Buffer) ||
+        !(image_chars = params->ImagePathName.Length / sizeof(WCHAR))) return;
+    basename = image;
+    for (DWORD i = 0; i < image_chars; ++i)
+        if (image[i] == '/' || image[i] == '\\') basename = image + i + 1;
+    basename_chars = image + image_chars - basename;
+    if (!basename_chars || basename_chars > 63) return;
+    length = ntdll_wcstoumbs( basename, basename_chars, image_name,
+                              sizeof(image_name) - 1, FALSE );
+    if (length <= 0 || (size_t)length >= sizeof(image_name)) return;
+    image_name[length] = 0;
+    if (strcasecmp( image_name, expected )) return;
+
+    temporary_length = snprintf( temporary_path, sizeof(temporary_path),
+                                 "%s.tmp-%ld", event_path, (long)getpid() );
+    if (temporary_length <= 0 || (size_t)temporary_length >= sizeof(temporary_path)) return;
+    fd = open( temporary_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600 );
+    if (fd == -1) return;
+    if (clock_gettime( CLOCK_MONOTONIC, &event_time ) ||
+        dprintf( fd, "{\"schema\":\"wine-startup-rendezvous-v2\","
+                 "\"phase\":\"before-signal-start-thread\",\"pid\":%ld,"
+                 "\"tid\":%ld,\"leader\":true,\"image_basename\":\"%s\","
+                 "\"event_monotonic_ns\":%llu,"
+                 "\"timeout_ms\":%lu,\"target_memory_bytes_read\":0,"
+                 "\"stack_bytes_read\":0,\"register_mask\":0}\n",
+                 (long)getpid(), (long)tid, image_name,
+                 (unsigned long long)event_time.tv_sec * 1000000000 + event_time.tv_nsec,
+                 timeout_ms ) < 0 || fsync( fd ))
+    {
+        close( fd );
+        unlink( temporary_path );
+        return;
+    }
+    close( fd );
+    if (link( temporary_path, event_path ))
+    {
+        unlink( temporary_path );
+        return;
+    }
+    unlink( temporary_path );
+
+    if (clock_gettime( CLOCK_MONOTONIC, &now )) return;
+    deadline = now;
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
+    if (deadline.tv_nsec >= 1000000000)
+    {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000;
+    }
+    while (access( release_path, F_OK ))
+    {
+        if (errno != ENOENT || clock_gettime( CLOCK_MONOTONIC, &now )) break;
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) break;
+        usleep( 1000 );
+    }
+    if (access( release_path, F_OK )) return;
+
+    temporary_length = snprintf( temporary_path, sizeof(temporary_path),
+                                 "%s.tmp-%ld", ack_path, (long)getpid() );
+    if (temporary_length <= 0 || (size_t)temporary_length >= sizeof(temporary_path)) return;
+    fd = open( temporary_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600 );
+    if (fd == -1) return;
+    if (clock_gettime( CLOCK_MONOTONIC, &ack_time ) ||
+        dprintf( fd, "{\"schema\":\"wine-startup-rendezvous-ack-v2\","
+                 "\"phase\":\"release-observed-before-signal-start-thread\","
+                 "\"pid\":%ld,\"tid\":%ld,\"leader\":true,"
+                 "\"image_basename\":\"%s\",\"event_monotonic_ns\":%llu,"
+                 "\"ack_monotonic_ns\":%llu,\"target_memory_bytes_read\":0,"
+                 "\"stack_bytes_read\":0,\"register_mask\":0}\n",
+                 (long)getpid(), (long)tid, image_name,
+                 (unsigned long long)event_time.tv_sec * 1000000000 + event_time.tv_nsec,
+                 (unsigned long long)ack_time.tv_sec * 1000000000 + ack_time.tv_nsec ) < 0 ||
+        fsync( fd ))
+    {
+        close( fd );
+        unlink( temporary_path );
+        return;
+    }
+    close( fd );
+    if (link( temporary_path, ack_path ))
+    {
+        unlink( temporary_path );
+        return;
+    }
+    unlink( temporary_path );
+
+    deadline = ack_time;
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
+    if (deadline.tv_nsec >= 1000000000)
+    {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000;
+    }
+    while (!access( ack_path, F_OK ))
+    {
+        if (clock_gettime( CLOCK_MONOTONIC, &now )) break;
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) break;
+        usleep( 1000 );
+    }
+#endif
+}
+
+
+/***********************************************************************
  *           init_thread_pipe
  *
  * Create the server->client communication pipe.
@@ -1801,6 +1953,7 @@ void server_init_process_done(void)
             wow64_params->Flags &= ~PROCESS_PARAMS_IMAGE_KEY_MISSING;
         }
     }
+    startup_rendezvous();
     signal_start_thread( main_image_info.TransferAddress, peb, suspend, NtCurrentTeb() );
 }
 

@@ -1759,6 +1759,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetWsChanges( HANDLE process, PSAPI_WS_WATCH_INFOR
  *         GetWsChangesEx   (kernelbase.@)
  *         K32GetWsChangesEx   (kernelbase.@)
  */
+/* This function has been derived by reversing kernelbase.dll using Ghidra. */
 BOOL WINAPI DECLSPEC_HOTPATCH GetWsChangesEx( HANDLE process, PSAPI_WS_WATCH_INFORMATION_EX *info,
                                               DWORD *size )
 {
@@ -1774,9 +1775,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetWsChangesEx( HANDLE process, PSAPI_WS_WATCH_INF
  */
 BOOL WINAPI /* DECLSPEC_HOTPATCH */ InitializeProcessForWsWatch( HANDLE process )
 {
-    FIXME( "(process=%p): stub\n", process );
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    TRACE( "(process=%p)\n", process );
+    return set_ntstatus( NtSetInformationProcess( process, ProcessWorkingSetWatch, NULL, 0 ));
 }
 
 

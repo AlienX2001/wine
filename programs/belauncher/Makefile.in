@@ -1,5 +1,5 @@
 MODULE    = belauncher.exe
-IMPORTS   = shlwapi shcore
+IMPORTS   = advapi32 shlwapi shcore
 
 EXTRADLLFLAGS = -mwindows -municode
 

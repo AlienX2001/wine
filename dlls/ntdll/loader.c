@@ -1812,6 +1812,17 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
     return status;
 }
 
+/* Pin a complete startup dependency graph, including modules attached early. */
+static NTSTATUS pin_module( LDR_DDAG_NODE *node, void *unused )
+{
+    LDR_DATA_TABLE_ENTRY *mod;
+
+    mod = CONTAINING_RECORD( node->Modules.Flink, LDR_DATA_TABLE_ENTRY, NodeModuleLink );
+    if (mod->LoadCount == -1) return STATUS_SUCCESS;
+    mod->LoadCount = -1;
+    return walk_node_dependencies( node, NULL, pin_module );
+}
+
 
 /*************************************************************************
  *		process_attach
@@ -1844,6 +1855,7 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
  *
  * The loader_section must be locked while calling this function.
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -1860,6 +1872,9 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
     if (wm->ldr.Flags & LDR_DONT_RESOLVE_REFS)
         return status;
 
+    /* An early dynamic load may become a startup import; pin its graph without reattaching. */
+    if (lpReserved && wm->ldr.LoadCount != -1) pin_module( node, NULL );
+
     /* prevent infinite recursion in case of cyclical dependencies */
     if (    ( wm->ldr.Flags & LDR_LOAD_IN_PROGRESS )
          || ( wm->ldr.Flags & LDR_PROCESS_ATTACHED ) )
@@ -1869,7 +1884,6 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
 
     /* Tag current MODREF to prevent recursive loop */
     wm->ldr.Flags |= LDR_LOAD_IN_PROGRESS;
-    if (lpReserved) wm->ldr.LoadCount = -1;  /* pin it if imported by the main exe */
     if (wm->ldr.ActivationContext) RtlActivateActivationContext( 0, wm->ldr.ActivationContext, &cookie );
 
     /* Recursively attach all DLLs this one depends on */
@@ -4629,6 +4643,7 @@ static void release_address_space(void)
  * Attach to all the loaded dlls.
  * If this is the first time, perform the full process initialization.
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 void loader_init( CONTEXT *context, void **entry )
 {
     static int attach_done;
@@ -4645,6 +4660,8 @@ void loader_init( CONTEXT *context, void **entry )
     if (!imports_fixup_done)
     {
         ANSI_STRING ctrl_routine = RTL_CONSTANT_STRING( "CtrlRoutine" );
+        UNICODE_STRING kernel32_name = RTL_CONSTANT_STRING( L"kernel32.dll" );
+        HMODULE kernel32_module;
         WINE_MODREF *kernel32;
         PEB *peb = NtCurrentTeb()->Peb;
         WCHAR env_str[16];
@@ -4709,20 +4726,32 @@ void loader_init( CONTEXT *context, void **entry )
         update_load_config( wm->ldr.DllBase );
 #endif
 
-        if ((status = load_dll( NULL, L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
+        /* Bootstrap code can use the process NLS tables, so apply the manifest first. */
+        actctx_init();
+        locale_init();
+
+        if (needs_elevation())
+            elevate_token();
+        get_env_var( L"WINESYSTEMDLLPATH", 0, &system_dll_path );
+
+        /* The first load already ran initializers; don't allocate a second TLS vector. */
+        if ((!NtCurrentTeb()->FlsSlots && !(NtCurrentTeb()->FlsSlots = fls_alloc_data())) ||
+            (status = alloc_thread_tls()) != STATUS_SUCCESS)
+        {
+            ERR( "Initial thread storage allocation failed\n" );
+            NtTerminateProcess( GetCurrentProcess(), STATUS_NO_MEMORY );
+        }
+
+        if ((status = LdrLoadDll( default_load_path, NULL, &kernel32_name, &kernel32_module )) != STATUS_SUCCESS)
         {
             MESSAGE( "wine: could not load kernel32.dll, status %lx\n", status );
             NtTerminateProcess( GetCurrentProcess(), status );
         }
+        kernel32 = get_modref( kernel32_module );
         node_kernel32 = kernel32->ldr.DdagNode;
         pBaseThreadInitThunk = RtlFindExportedRoutineByName( kernel32->ldr.DllBase, "BaseThreadInitThunk" );
         LdrGetProcedureAddress( kernel32->ldr.DllBase, &ctrl_routine, 0, (void **)&pCtrlRoutine );
 
-        actctx_init();
-        locale_init();
-        if (needs_elevation())
-            elevate_token();
-        get_env_var( L"WINESYSTEMDLLPATH", 0, &system_dll_path );
         if (wm->ldr.Flags & LDR_COR_ILONLY)
             status = fixup_imports_ilonly( wm, NULL, entry );
         else
@@ -4754,17 +4783,9 @@ void loader_init( CONTEXT *context, void **entry )
         wm = get_modref( NtCurrentTeb()->Peb->ImageBaseAddress );
     }
 
-    NtCurrentTeb()->FlsSlots = fls_alloc_data();
-
     if (!attach_done)  /* first time around */
     {
         attach_done = 1;
-        if ((status = alloc_thread_tls()) != STATUS_SUCCESS)
-        {
-            ERR( "TLS init  failed when loading %s, status %lx\n",
-                 debugstr_w(NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer), status );
-            NtTerminateProcess( GetCurrentProcess(), status );
-        }
         wm->ldr.Flags |= LDR_PROCESS_ATTACHED;  /* don't try to attach again */
         if (wm->ldr.ActivationContext)
             RtlActivateActivationContext( 0, wm->ldr.ActivationContext, &cookie );
@@ -4795,6 +4816,7 @@ void loader_init( CONTEXT *context, void **entry )
     }
     else
     {
+        NtCurrentTeb()->FlsSlots = fls_alloc_data();
         if ((status = alloc_thread_tls()) != STATUS_SUCCESS)
             NtTerminateThread( GetCurrentThread(), status );
         thread_attach();

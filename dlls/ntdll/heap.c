@@ -2571,6 +2571,29 @@ ULONG WINAPI RtlGetProcessHeaps( ULONG count, HANDLE *heaps )
 }
 
 /***********************************************************************
+ *           RtlEnumProcessHeaps    (NTDLL.@)
+ */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
+NTSTATUS WINAPI RtlEnumProcessHeaps( PRTL_ENUM_HEAPS_ROUTINE callback, void *parameter )
+{
+    NTSTATUS status;
+    struct list *ptr;
+
+    RtlEnterCriticalSection( &process_heap->cs );
+    status = callback( process_heap, parameter );
+    if (status >= 0)
+    {
+        LIST_FOR_EACH( ptr, &process_heap->entry )
+        {
+            status = callback( LIST_ENTRY( ptr, struct heap, entry ), parameter );
+            if (status < 0) break;
+        }
+    }
+    RtlLeaveCriticalSection( &process_heap->cs );
+    return status;
+}
+
+/***********************************************************************
  *           RtlQueryHeapInformation    (NTDLL.@)
  */
 NTSTATUS WINAPI RtlQueryHeapInformation( HANDLE handle, HEAP_INFORMATION_CLASS info_class,

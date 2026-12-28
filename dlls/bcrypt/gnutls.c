@@ -2602,6 +2602,7 @@ static NTSTATUS key_asymmetric_verify( void *args )
 
     ret = pgnutls_pubkey_verify_hash2( key_data(key)->a.pubkey, sign_alg, verify_flags, &gnutls_hash, &gnutls_signature );
     if (gnutls_signature.data != params->signature) free( gnutls_signature.data );
+    if (ret < 0) WARN( "V282VERIFY fail alg=%u hashlen=%u siglen=%u ret=%d\n", key->alg_id, params->hash_len, params->signature_len, ret );
     return (ret < 0) ? STATUS_INVALID_SIGNATURE : STATUS_SUCCESS;
 }
 

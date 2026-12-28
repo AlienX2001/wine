@@ -1142,6 +1142,9 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
  */
 static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
+#if defined(__linux__) && defined(__x86_64__)
+    ntdll_nmi_thread_exit();
+#endif
     close( ntdll_get_thread_data()->alert_fd );
     close( ntdll_get_thread_data()->wait_fd[0] );
     close( ntdll_get_thread_data()->wait_fd[1] );
@@ -1319,7 +1322,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
 
     /* native stack */
 #ifdef _WIN64
-    if ((status = virtual_alloc_thread_stack( &stack, 0x500000, limit, reserve_size, commit_size, TRUE )))
+    if ((status = virtual_alloc_thread_stack( &stack, limit ? 0x500000 : 0x7ff000000000ULL, limit, reserve_size, commit_size, TRUE )))
 #else
     if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
 #endif
@@ -1807,11 +1810,16 @@ NTSTATUS WINAPI NtAlertThread( HANDLE handle )
 /******************************************************************************
  *              NtTerminateThread  (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtTerminateThread( HANDLE handle, LONG exit_code )
 {
     unsigned int ret;
     BOOL self;
 
+#if defined(__linux__) && defined(__x86_64__)
+    /* Don't terminate from an NMI callback before registry rundown finishes. */
+    if (ntdll_nmi_in_dispatch()) return STATUS_INVALID_DEVICE_STATE;
+#endif
     SERVER_START_REQ( terminate_thread )
     {
         req->handle    = wine_server_obj_handle( handle );

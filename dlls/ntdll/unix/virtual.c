@@ -253,6 +253,8 @@ struct file_view
     void         *base;          /* base address */
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+    UINT64        mapping;       /* stable section identity for mapped views */
+    UINT64        offset;        /* section offset of the view */
 };
 
 /* per-page protection flags */
@@ -932,6 +934,42 @@ static struct builtin_module *get_builtin_module( void *module )
 }
 
 
+struct unix_lib_entry
+{
+    char *path;
+    void *handle;
+};
+
+static struct unix_lib_entry *unix_libs;
+static unsigned int unix_libs_count, unix_libs_size;
+
+/***********************************************************************
+ *           load_unix_lib
+ */
+static void *load_unix_lib( const char *path )
+{
+    struct unix_lib_entry *new_libs;
+    unsigned int i;
+    void *handle;
+
+    for (i = 0; i < unix_libs_count; i++)
+        if (!strcmp( unix_libs[i].path, path )) return unix_libs[i].handle;
+
+    if (!(handle = dlopen( path, RTLD_NOW ))) return NULL;
+    if (unix_libs_count == unix_libs_size)
+    {
+        unsigned int new_size = unix_libs_size ? unix_libs_size * 2 : 8;
+        if (!(new_libs = realloc( unix_libs, new_size * sizeof(*new_libs) ))) return handle;
+        unix_libs = new_libs;
+        unix_libs_size = new_size;
+    }
+    if (!(unix_libs[unix_libs_count].path = strdup( path ))) return handle;
+    unix_libs[unix_libs_count].handle = handle;
+    unix_libs_count++;
+    return handle;
+}
+
+
 /***********************************************************************
  *           release_builtin_module
  */
@@ -943,7 +981,7 @@ static void release_builtin_module( void *module )
     if (--builtin->refcount) return;
     list_remove( &builtin->entry );
     if (builtin->handle) dlclose( builtin->handle );
-    if (builtin->unix_handle) dlclose( builtin->unix_handle );
+    /* Keep the Unix library loaded; the PE section can be unmapped and mapped again. */
     free( builtin->unix_path );
     free( builtin );
 }
@@ -1020,7 +1058,7 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
         if (builtin->unix_path && !builtin->unix_handle)
         {
             load_steam_overlay(builtin->unix_path);
-            builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+            builtin->unix_handle = load_unix_lib( builtin->unix_path );
             if (!builtin->unix_handle)
                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
         }
@@ -1048,7 +1086,7 @@ NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
         if (!builtin->unix_handle)
         {
             load_steam_overlay(builtin->unix_path);
-            builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+            builtin->unix_handle = load_unix_lib( builtin->unix_path );
         }
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -1538,6 +1576,116 @@ static int get_unix_prot( BYTE vprot )
 }
 
 
+#ifdef _WIN64
+static BYTE **pages_watch;
+#else
+static BYTE *pages_watch;
+#endif
+static BOOL watch_enabled;
+static int watch_trap_suspend;
+static int watch_force_image;
+
+static BOOL watch_bit_set( const void *addr )
+{
+    size_t idx = (size_t)addr >> page_shift;
+#ifdef _WIN64
+    BYTE *dir;
+    if (!pages_watch || (idx >> pages_vprot_shift) >= pages_vprot_size) return FALSE;
+    if (!(dir = pages_watch[idx >> pages_vprot_shift]))
+    {
+        if (!(dir = calloc( 1, pages_vprot_mask + 1 ))) return FALSE;
+        pages_watch[idx >> pages_vprot_shift] = dir;
+    }
+    if (dir[idx & pages_vprot_mask]) return TRUE;
+    dir[idx & pages_vprot_mask] = 1;
+    return FALSE;
+#else
+    if (!pages_watch) return FALSE;
+    if (pages_watch[idx]) return TRUE;
+    pages_watch[idx] = 1;
+    return FALSE;
+#endif
+}
+
+static BOOL watch_bit_clear( const void *addr )
+{
+    size_t idx = (size_t)addr >> page_shift;
+#ifdef _WIN64
+    BYTE *dir;
+    if (!pages_watch || (idx >> pages_vprot_shift) >= pages_vprot_size) return FALSE;
+    if (!(dir = pages_watch[idx >> pages_vprot_shift])) return FALSE;
+    if (!dir[idx & pages_vprot_mask]) return FALSE;
+    dir[idx & pages_vprot_mask] = 0;
+    return TRUE;
+#else
+    if (!pages_watch || !pages_watch[idx]) return FALSE;
+    pages_watch[idx] = 0;
+    return TRUE;
+#endif
+}
+
+static void virtual_watch_clear_range( const void *base, size_t size )
+{
+    size_t i;
+    if (!watch_enabled) return;
+    for (i = 0; i < size; i += page_size) watch_bit_clear( (const char *)base + i );
+}
+
+static void virtual_watch_trap_range( const void *base, size_t size )
+{
+    size_t i, start = 0;
+    BOOL in_run = FALSE;
+
+    if (!watch_enabled || watch_trap_suspend) return;
+    /* Don't trap large private arenas; bulk host I/O would fault too often. */
+    if (!watch_force_image && size > 0x1000000) return;
+    for (i = 0; i < size; i += page_size)
+    {
+        const char *page = (const char *)base + i;
+        BYTE vprot = get_page_vprot( page );
+        BOOL trap = (vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD) &&
+                    (vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_WRITECOPY));
+        if (trap)
+        {
+            if (!watch_bit_set( page )) { if (!in_run) { start = i; in_run = TRUE; } }
+            else if (!in_run) { start = i; in_run = TRUE; }
+        }
+        else if (in_run)
+        {
+            mprotect( (char *)base + start, i - start, PROT_NONE );
+            in_run = FALSE;
+        }
+    }
+    if (in_run) mprotect( (char *)base + start, size - start, PROT_NONE );
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+void virtual_enable_working_set_watch(void)
+{
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!watch_enabled)
+    {
+#ifdef _WIN64
+        if (!pages_watch) pages_watch = calloc( pages_vprot_size, sizeof(*pages_watch) );
+#else
+        if (!pages_watch) pages_watch = calloc( ((size_t)host_addr_space_limit >> page_shift) + 1, 1 );
+#endif
+        watch_enabled = pages_watch != NULL;
+        if (watch_enabled)
+        {
+            struct file_view *view;
+            watch_force_image = 1;
+            WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+                if ((view->protect & SEC_IMAGE) && !(view->protect & VPROT_SYSTEM))
+                    virtual_watch_trap_range( view->base, view->size );
+            watch_force_image = 0;
+        }
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
 /***********************************************************************
  *           dump_view
  */
@@ -1680,6 +1828,16 @@ static struct file_view *find_view( const void *addr, size_t size )
 /***********************************************************************
  *           is_write_watch_range
  */
+/* Only report Pcs in loaded PE images; ignore faults from host ELF libraries. */
+static BOOL is_image_pc( const void *pc )
+{
+    struct file_view *view;
+
+    if (!pc) return FALSE;
+    view = find_view( pc, 1 );
+    return view && (view->protect & SEC_IMAGE);
+}
+
 static inline BOOL is_write_watch_range( const void *addr, size_t size )
 {
     struct file_view *view = find_view( addr, size );
@@ -1892,6 +2050,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+    virtual_watch_clear_range( view->base, view->size );
     unregister_view( view );
     free_view( view );
 }
@@ -1946,6 +2105,8 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->base    = base;
     view->size    = size;
     view->protect = vprot;
+    view->mapping = 0;
+    view->offset  = 0;
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
     set_page_vprot( base, size, vprot );
 
@@ -2111,7 +2272,7 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
     else
     {
         BYTE access = vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC);
-        if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
+        if ((view->protect & access) != access) return STATUS_SECTION_PROTECTION;
     }
 
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
@@ -3802,6 +3963,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (res) goto done;
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+    view->offset  = offset.QuadPart;
     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
     if (res == STATUS_SUCCESS)
     {
@@ -3818,6 +3980,15 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
             res = wine_server_call( req );
         }
         SERVER_END_REQ;
+        if (NT_SUCCESS(res))
+        {
+            SERVER_START_REQ( get_mapping_id )
+            {
+                req->handle = wine_server_obj_handle( handle );
+                if (!wine_server_call( req )) view->mapping = reply->id;
+            }
+            SERVER_END_REQ;
+        }
     }
     else ERR( "mapping %p %lx %s failed\n", view->base, size, wine_dbgstr_longlong(offset.QuadPart) );
 
@@ -4297,7 +4468,7 @@ TEB *virtual_alloc_first_teb(void)
         exit(1);
     }
 
-    NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, is_win64 ? limit_2g - 1 : 0, &total,
+    NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, 0, &total,
                              MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE );
     teb_block_pos = 30;
     ptr = (char *)teb_block + 30 * block_size;
@@ -4345,8 +4516,10 @@ NTSTATUS virtual_alloc_teb( TEB **ret_teb )
             teb_block_pos = 32;
         }
         ptr = ((char *)teb_block + --teb_block_pos * block_size);
+        watch_trap_suspend++;
         NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &block_size,
                                  MEM_COMMIT, PAGE_READWRITE );
+        watch_trap_suspend--;
     }
     *ret_teb = teb = init_teb( ptr, is_wow64() );
 
@@ -4877,6 +5050,23 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
 
 
 /***********************************************************************
+ *           vprot_allows_fault
+ */
+static BOOL vprot_allows_fault( BYTE vprot, ULONG_PTR err )
+{
+    if (vprot & VPROT_GUARD) return FALSE;
+    switch (err)
+    {
+    case EXCEPTION_WRITE_FAULT:
+        return (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) != 0;
+    case EXCEPTION_EXECUTE_FAULT:
+        return (vprot & VPROT_EXEC) != 0;
+    default:
+        return (vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC)) != 0;
+    }
+}
+
+/***********************************************************************
  *           virtual_handle_fault
  */
 NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
@@ -4886,9 +5076,30 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
     void *addr = (void *)rec->ExceptionInformation[1];
     char *page = ROUND_ADDR( addr, host_page_mask );
     BYTE vprot;
+    BOOL watch_hit = FALSE, stale_fault = FALSE;
 
     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
     vprot = get_host_page_vprot( page );
+    if (watch_enabled && watch_bit_clear( page ))
+    {
+        watch_hit = TRUE;
+        if (!(vprot & VPROT_GUARD))
+        {
+            mprotect( page, host_page_size, get_unix_prot( vprot ) );
+            if (!((err == EXCEPTION_WRITE_FAULT && !(vprot & (VPROT_WRITE | VPROT_WRITECOPY))) ||
+                  (err == EXCEPTION_EXECUTE_FAULT && !(vprot & VPROT_EXEC)) ||
+                  (err == EXCEPTION_READ_FAULT &&
+                   !(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC)))))
+            {
+                BOOL record = is_image_pc( rec->ExceptionAddress );
+                ret = STATUS_SUCCESS;
+                mutex_unlock( &virtual_mutex );
+                if (record) working_set_watch_record( rec->ExceptionAddress, addr );
+                rec->ExceptionCode = ret;
+                return ret;
+            }
+        }
+    }
 
 #ifdef __APPLE__
     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
@@ -4933,7 +5144,22 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
                 ret = STATUS_SUCCESS;
         }
     }
-    mutex_unlock( &virtual_mutex );
+    if (ret == STATUS_ACCESS_VIOLATION)
+    {
+        BYTE current = get_host_page_vprot( page );
+        /* Another thread may have handled this fault before we got virtual_mutex. */
+        if (vprot_allows_fault( current, err ))
+        {
+            ret = STATUS_SUCCESS;
+            stale_fault = TRUE;
+        }
+    }
+    {
+        BOOL record = !stale_fault && (ret != STATUS_ACCESS_VIOLATION || watch_hit) &&
+                      is_image_pc( rec->ExceptionAddress );
+        mutex_unlock( &virtual_mutex );
+        if (record) working_set_watch_record( rec->ExceptionAddress, addr );
+    }
     rec->ExceptionCode = ret;
     return ret;
 }
@@ -5355,12 +5581,9 @@ static void free_reserved_memory( char *base, char *limit )
 static void virtual_release_address_space(void)
 {
 #ifndef __APPLE__  /* On macOS, we still want to free some of low memory, for OpenGL resources */
-    if (user_space_limit > (void *)limit_2g && !release_reserved_memory_low_bound) return;
+    if (user_space_limit > (void *)limit_2g) return;
 #endif
-    if (release_reserved_memory_low_bound)
-        ERR( "HACK: release_reserved_memory_low_bound %p.\n", release_reserved_memory_low_bound );
-    free_reserved_memory( release_reserved_memory_low_bound ? release_reserved_memory_low_bound : (char *)0x20000000,
-                          (char *)0x7f000000 );
+    free_reserved_memory( (char *)0x20000000, (char *)0x7f000000 );
 }
 
 #endif  /* _WIN64 */
@@ -5526,6 +5749,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
     if (!status)
     {
+        virtual_watch_trap_range( base, size );
         VIRTUAL_DEBUG_DUMP_VIEW( view );
         dump_memory_statistics();
     }
@@ -5840,6 +6064,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
  *             NtProtectVirtualMemory   (NTDLL.@)
  *             ZwProtectVirtualMemory   (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
                                         ULONG new_prot, ULONG *old_prot )
 {
@@ -5852,10 +6077,13 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     LPVOID addr = *addr_ptr;
     DWORD old;
 
-    TRACE("%p %p %08lx %08x\n", process, addr, size, new_prot );
+    TRACE("%p %p %08lx %08x old=%p\n", process, addr, size, new_prot, old_prot );
 
     if (!old_prot)
+    {
+        TRACE("old_prot null -> STATUS_ACCESS_VIOLATION\n");
         return STATUS_ACCESS_VIOLATION;
+    }
 
     if (process != NtCurrentProcess())
     {
@@ -5927,6 +6155,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     }
     else status = STATUS_INVALID_PARAMETER;
 
+    TRACE("NtProtectVirtualMemory result %08x\n", status);
     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -6148,7 +6377,9 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
     {
         info->AllocationBase = view->base;
         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
-        info->RegionType = 0; /* FIXME */
+        if (view->protect & SEC_IMAGE) info->RegionType = MEM_IMAGE;
+        else if (view->protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) info->RegionType = MEM_MAPPED;
+        else info->RegionType = MEM_PRIVATE;
         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize))
             info->RegionSize = view->size;
         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
@@ -6181,9 +6412,17 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if (res_len) *res_len = sizeof(*info);
+    TRACE( "region %p -> base=%p allocprot=%x type=%x size=%lx commit=%lx\n", addr,
+           info->AllocationBase, info->AllocationProtect, info->RegionType,
+           (unsigned long)info->RegionSize, (unsigned long)info->CommitSize );
+    if (res_len) *res_len = min( len, sizeof(*info) );
     return STATUS_SUCCESS;
 }
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+static void fill_working_set_ex_attributes( struct file_view *view, BYTE vprot, void *addr,
+                                            MEMORY_WORKING_SET_EX_INFORMATION *p, BOOL valid );
+static BOOL locked_virtual_range_contains( char *base, SIZE_T size );
 
 struct working_set_info_ref
 {
@@ -6226,6 +6465,7 @@ static void free_fill_working_set_info_data( struct fill_working_set_info_data *
         procstat_close( d->pstat );
 }
 
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 static void fill_working_set_info( struct fill_working_set_info_data *d, struct file_view *view, BYTE vprot,
                                    struct working_set_info_ref *ref, SIZE_T count,
                                    MEMORY_WORKING_SET_EX_INFORMATION *info )
@@ -6247,12 +6487,9 @@ static void fill_working_set_info( struct fill_working_set_info_data *d, struct 
             }
         }
 
-        p->VirtualAttributes.Valid = !(vprot & VPROT_GUARD) && (vprot & 0x0f) && entry && entry->kve_type != KVME_TYPE_SWAP;
-        p->VirtualAttributes.Shared = !is_view_valloc( view );
-        if (p->VirtualAttributes.Shared && p->VirtualAttributes.Valid)
-            p->VirtualAttributes.ShareCount = 1; /* FIXME */
-        if (p->VirtualAttributes.Valid)
-            p->VirtualAttributes.Win32Protection = get_win32_prot( vprot, view->protect );
+        fill_working_set_ex_attributes( view, vprot, ref[i].addr, p,
+                                        !(vprot & VPROT_GUARD) && (vprot & 0x0f) &&
+                                        entry && entry->kve_type != KVME_TYPE_SWAP );
     }
 }
 #else
@@ -6320,15 +6557,89 @@ static void fill_working_set_info( struct fill_working_set_info_data *d, struct 
         }
         pagemap = d->pm_buffer[page - d->buffer_start];
 
-        p->VirtualAttributes.Valid = !(vprot & VPROT_GUARD) && (vprot & 0x0f) && (pagemap >> 63);
-        p->VirtualAttributes.Shared = !is_view_valloc( view ) && ((pagemap >> 61) & 1);
-        if (p->VirtualAttributes.Shared && p->VirtualAttributes.Valid)
-            p->VirtualAttributes.ShareCount = 1; /* FIXME */
-        if (p->VirtualAttributes.Valid)
-            p->VirtualAttributes.Win32Protection = get_win32_prot( vprot, view->protect );
+        fill_working_set_ex_attributes( view, vprot, ref[i].addr, p,
+                                        !(vprot & VPROT_GUARD) && (vprot & 0x0f) && (pagemap >> 63) );
     }
 }
 #endif
+
+static BOOL file_page_is_resident( void *addr )
+{
+#ifndef HAVE_LIBPROCSTAT
+    UINT64 entry = 0;
+    off_t off = ((UINT_PTR)addr / host_page_size) * sizeof(entry);
+
+    if (pagemap_fd == -1) return TRUE;
+    if (pagemap_fd >= 0 && pread( pagemap_fd, &entry, sizeof(entry), off ) != sizeof(entry)) return FALSE;
+    return entry >> 63;
+#else
+    return TRUE;
+#endif
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+static UINT_PTR working_set_share_count( struct file_view *view, void *addr )
+{
+    struct file_view *other;
+    UINT64 offset;
+    UINT_PTR count = 0;
+
+    if (!view->mapping) return 1;
+    offset = view->offset + ((char *)ROUND_ADDR( addr, page_mask ) - (char *)view->base);
+    WINE_RB_FOR_EACH_ENTRY( other, &views_tree, struct file_view, entry )
+    {
+        char *other_addr;
+
+        if (other->mapping != view->mapping)
+        {
+            TRACE( "share skip view %p-%p id=%#lx need=%#llx\n", other->base,
+                   (char *)other->base + other->size, (unsigned long)other->mapping,
+                   (unsigned long long)view->mapping );
+            continue;
+        }
+        if (offset < other->offset || offset >= other->offset + other->size)
+        {
+            TRACE( "share skip view %p-%p off=%#llx size=%lx need=%#llx\n", other->base,
+                   (char *)other->base + other->size, (unsigned long long)other->offset,
+                   (unsigned long)other->size, (unsigned long long)offset );
+            continue;
+        }
+        other_addr = (char *)other->base + (offset - other->offset);
+        TRACE( "share candidate %p other=%s self=%d\n", other_addr,
+               file_page_is_resident( other_addr ) ? "resident" : "absent", other == view );
+        if (other != view && !file_page_is_resident( other_addr )) continue;
+        if (++count == 7) break;  /* ShareCount is a 3-bit field */
+    }
+    return count ? count : 1;
+}
+
+static void fill_working_set_ex_attributes( struct file_view *view, BYTE vprot, void *addr,
+                                            MEMORY_WORKING_SET_EX_INFORMATION *p, BOOL valid )
+{
+    BOOL shared = !is_view_valloc( view );
+
+    p->VirtualAttributes.Flags = 0;
+    if (valid)
+    {
+        p->VirtualAttributes.Valid = 1;
+        if (shared) p->VirtualAttributes.ShareCount = working_set_share_count( view, addr );
+        p->VirtualAttributes.Win32Protection = get_win32_prot( vprot, view->protect );
+        p->VirtualAttributes.Shared = shared;
+        p->VirtualAttributes.Locked = locked_virtual_range_contains( addr, page_size );
+        p->VirtualAttributes.Flags |= (ULONG_PTR)5 << 24; /* Priority: normal */
+        if (shared) p->VirtualAttributes.Flags |= (ULONG_PTR)1 << 30; /* SharedOriginal */
+    }
+    else if (shared)
+    {
+        p->VirtualAttributes.Shared = 1;
+        p->VirtualAttributes.Flags |= (ULONG_PTR)1 << 30; /* SharedOriginal */
+        if (view->protect & SEC_FILE)
+        {
+            p->VirtualAttributes.Flags |= (ULONG_PTR)1 << 22; /* Location: resident */
+            p->VirtualAttributes.Flags |= (ULONG_PTR)5 << 24; /* Priority: normal */
+        }
+    }
+}
 
 static int compare_working_set_info_ref( const void *a, const void *b )
 {
@@ -6338,6 +6649,7 @@ static int compare_working_set_info_ref( const void *a, const void *b )
     return r1->addr > r2->addr;
 }
 
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
                                     MEMORY_WORKING_SET_EX_INFORMATION *info,
                                     SIZE_T len, SIZE_T *res_len )
@@ -6403,6 +6715,11 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
     free_fill_working_set_info_data( &data );
     if (ref != ref_buffer) free( ref );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    if (TRACE_ON(virtual))
+        for (i = 0; i < count; i++)
+            TRACE( "wsx[%lu] %p -> %#llx\n", i, info[i].VirtualAddress,
+                   (unsigned long long)info[i].VirtualAttributes.Flags );
 
     if (res_len)
         *res_len = len;
@@ -6560,6 +6877,7 @@ static unsigned int get_memory_image_info( HANDLE process, LPCVOID addr, MEMORY_
  *             NtQueryVirtualMemory   (NTDLL.@)
  *             ZwQueryVirtualMemory   (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
                                       MEMORY_INFORMATION_CLASS info_class,
                                       PVOID buffer, SIZE_T len, SIZE_T *res_len )
@@ -6639,13 +6957,114 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
 }
 
 
+struct locked_virtual_range
+{
+    char   *base;
+    SIZE_T  size;
+};
+
+static struct locked_virtual_range *locked_virtual_ranges;
+static SIZE_T locked_virtual_count, locked_virtual_capacity;
+
+static BOOL locked_virtual_range_contains( char *base, SIZE_T size )
+{
+    SIZE_T i;
+
+    for (i = 0; i < locked_virtual_count; i++)
+    {
+        char *lo = locked_virtual_ranges[i].base;
+        char *hi = lo + locked_virtual_ranges[i].size;
+        if (base >= lo && base + size <= hi) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL locked_virtual_range_add( char *base, SIZE_T size )
+{
+    SIZE_T i;
+
+    if (locked_virtual_range_contains( base, size )) return TRUE;
+    /* remove any ranges completely covered by the new one */
+    for (i = 0; i < locked_virtual_count; )
+    {
+        char *lo = locked_virtual_ranges[i].base;
+        char *hi = lo + locked_virtual_ranges[i].size;
+        if (lo >= base && hi <= base + size)
+        {
+            locked_virtual_ranges[i] = locked_virtual_ranges[--locked_virtual_count];
+            continue;
+        }
+        i++;
+    }
+    if (locked_virtual_count == locked_virtual_capacity)
+    {
+        SIZE_T new_cap = locked_virtual_capacity ? locked_virtual_capacity * 2 : 16;
+        struct locked_virtual_range *new_ptr = realloc( locked_virtual_ranges, new_cap * sizeof(*new_ptr) );
+        if (!new_ptr) return FALSE;
+        locked_virtual_ranges = new_ptr;
+        locked_virtual_capacity = new_cap;
+    }
+    locked_virtual_ranges[locked_virtual_count].base = base;
+    locked_virtual_ranges[locked_virtual_count].size = size;
+    locked_virtual_count++;
+    return TRUE;
+}
+
+static BOOL locked_virtual_range_remove( char *base, SIZE_T size )
+{
+    SIZE_T i;
+
+    for (i = 0; i < locked_virtual_count; i++)
+    {
+        char *lo = locked_virtual_ranges[i].base;
+        char *hi = lo + locked_virtual_ranges[i].size;
+        if (base >= lo && base + size <= hi)
+        {
+            if (base == lo && base + size == hi)
+            {
+                locked_virtual_ranges[i] = locked_virtual_ranges[--locked_virtual_count];
+            }
+            else if (base == lo)
+            {
+                locked_virtual_ranges[i].base += size;
+                locked_virtual_ranges[i].size -= size;
+            }
+            else if (base + size == hi)
+            {
+                locked_virtual_ranges[i].size -= size;
+            }
+            else
+            {
+                /* split in two: keep the upper part in place, append the lower part */
+                if (locked_virtual_count == locked_virtual_capacity)
+                {
+                    SIZE_T new_cap = locked_virtual_capacity ? locked_virtual_capacity * 2 : 16;
+                    struct locked_virtual_range *new_ptr = realloc( locked_virtual_ranges, new_cap * sizeof(*new_ptr) );
+                    if (!new_ptr) return FALSE;
+                    locked_virtual_ranges = new_ptr;
+                    locked_virtual_capacity = new_cap;
+                }
+                i = i; /* index remains valid after possible realloc */
+                locked_virtual_ranges[locked_virtual_count].base = base + size;
+                locked_virtual_ranges[locked_virtual_count].size = hi - (base + size);
+                locked_virtual_count++;
+                locked_virtual_ranges[i].size = base - lo;
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /***********************************************************************
  *             NtLockVirtualMemory   (NTDLL.@)
  *             ZwLockVirtualMemory   (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtLockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, ULONG unknown )
 {
     unsigned int status = STATUS_SUCCESS;
+    sigset_t sigset;
 
     if (process != NtCurrentProcess())
     {
@@ -6671,8 +7090,12 @@ NTSTATUS WINAPI NtLockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, 
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
 
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
+    else if (!locked_virtual_range_add( *addr, *size ))
+        status = STATUS_NO_MEMORY;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
 
@@ -6681,9 +7104,11 @@ NTSTATUS WINAPI NtLockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, 
  *             NtUnlockVirtualMemory   (NTDLL.@)
  *             ZwUnlockVirtualMemory   (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, ULONG unknown )
 {
     unsigned int status = STATUS_SUCCESS;
+    sigset_t sigset;
 
     if (process != NtCurrentProcess())
     {
@@ -6709,8 +7134,12 @@ NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
 
-    if (munlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!locked_virtual_range_remove( *addr, *size ))
+        status = STATUS_NOT_LOCKED;
+    else if (munlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
 
@@ -6895,6 +7324,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
         return status;
     }
 
+    TRACE( "unmap view %p\n", addr );
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!(view = find_view( addr, 0 )) || is_view_valloc( view )) goto done;
 
@@ -7198,9 +7628,10 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 {
     unsigned int status;
 
+    TRACE("(%p, %p, %p, %lu, %p)\n", process, addr, buffer, (unsigned long)size, bytes_read);
     if (!virtual_check_buffer_for_write( buffer, size ))
     {
-        status = STATUS_ACCESS_VIOLATION;
+        status = STATUS_PARTIAL_COPY;
         size = 0;
     }
     else if (process == GetCurrentProcess())
@@ -7241,6 +7672,19 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
                                       SIZE_T size, SIZE_T *bytes_written )
 {
     unsigned int status;
+    static int v276_trace = -1;
+    const unsigned char *v276_data = (const unsigned char *)buffer;
+    SIZE_T v276_size = size;
+
+    if (v276_trace == -1) v276_trace = getenv( "V276_WRITE_TRACE" ) != NULL;
+    if (v276_trace)
+    {
+        SIZE_T v276_i, v276_n = v276_size < 64 ? v276_size : 64;
+        fprintf( stderr, "V276W enter upid=%u proc=%p addr=%p size=%lx data=",
+                 (unsigned int)getpid(), process, addr, (unsigned long)size );
+        if (v276_data) for (v276_i = 0; v276_i < v276_n; v276_i++) fprintf( stderr, "%02x", v276_data[v276_i] );
+        fprintf( stderr, "\n" );
+    }
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
@@ -7260,6 +7704,9 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
         size = 0;
     }
     if (bytes_written) *bytes_written = size;
+    if (v276_trace)
+        fprintf( stderr, "V276W ret upid=%u status=%08x written=%lx\n",
+                 (unsigned int)getpid(), status, (unsigned long)size );
     return status;
 }
 

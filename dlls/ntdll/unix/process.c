@@ -73,11 +73,55 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
+#define WS_WATCH_MAX_RECORDS 4096
+struct ws_watch_entry
+{
+    void     *pc;
+    void     *va;
+    ULONG_PTR tid;
+    ULONG_PTR flags;
+};
+static struct ws_watch_entry ws_watch_entries[WS_WATCH_MAX_RECORDS];
+static int  ws_watch_active;
+static LONG ws_watch_count;
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+void working_set_watch_record( void *pc, void *va )
+{
+    LONG count;
+
+    if (!__atomic_load_n( &ws_watch_active, __ATOMIC_ACQUIRE )) return;
+    count = __atomic_load_n( &ws_watch_count, __ATOMIC_RELAXED );
+    for (;;)
+    {
+        if (count >= WS_WATCH_MAX_RECORDS) return;
+        if (__atomic_compare_exchange_n( &ws_watch_count, &count, count + 1, FALSE,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED )) break;
+    }
+    ws_watch_entries[count].pc    = pc;
+    /* Encode soft faults in the low bit of FaultingVa. */
+    ws_watch_entries[count].va    = (void *)((ULONG_PTR)va | 1);
+    ws_watch_entries[count].tid   = (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+    ws_watch_entries[count].flags = 0;
+}
 
 static ULONG execute_flags = MEM_EXECUTE_OPTION_DISABLE;
 
 static UINT process_error_mode;
 ULONG process_cookie = 0xdeadbeef;
+
+/* Return the exact exception; callers need more than a boolean fault result. */
+static NTSTATUS copy_process_debug_handle( HANDLE *info, HANDLE debug )
+{
+    jmp_buf jmp;
+    NTSTATUS status;
+
+    if ((status = setjmp( jmp ))) return status;
+    ntdll_set_exception_jmp_buf( jmp );
+    *info = debug;
+    ntdll_set_exception_jmp_buf( NULL );
+    return STATUS_SUCCESS;
+}
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
@@ -1152,6 +1196,7 @@ static NTSTATUS get_unix_pid( HANDLE process, int *pid )
 /**********************************************************************
  *           NtQueryInformationProcess  (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info,
                                            ULONG size, ULONG *ret_len )
 {
@@ -1170,7 +1215,6 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
     UNIMPLEMENTED_INFO_CLASS(ProcessLdtSize);
     UNIMPLEMENTED_INFO_CLASS(ProcessIoPortHandlers);
     UNIMPLEMENTED_INFO_CLASS(ProcessPooledUsageAndLimits);
-    UNIMPLEMENTED_INFO_CLASS(ProcessWorkingSetWatch);
     UNIMPLEMENTED_INFO_CLASS(ProcessUserModeIOPL);
     UNIMPLEMENTED_INFO_CLASS(ProcessEnableAlignmentFaultFixup);
     UNIMPLEMENTED_INFO_CLASS(ProcessWx86Information);
@@ -1401,15 +1445,85 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                     req->handle = wine_server_obj_handle( handle );
                     ret = wine_server_call( req );
                     debug = wine_server_ptr_handle( reply->debug );
-                    *(DWORD *)info = reply->debug_children;
+                    if (!ret || ret == STATUS_PORT_NOT_SET) *(DWORD *)info = reply->debug_children;
                 }
                 SERVER_END_REQ;
+                if (ret && ret != STATUS_PORT_NOT_SET) return ret;
                 if (ret == STATUS_SUCCESS) NtClose( debug );
                 else if (ret == STATUS_PORT_NOT_SET) ret = STATUS_SUCCESS;
             }
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
         break;
+
+    case ProcessWorkingSetWatch:
+    case ProcessWorkingSetWatchEx:
+    {
+        unsigned int record_size = (class == ProcessWorkingSetWatchEx) ? 32 : 2 * sizeof(void *);
+        int initialized = 0, current = (handle == NtCurrentProcess()), full;
+        LONG count;
+        ULONG total;
+
+        SERVER_START_REQ(get_process_working_set_watch)
+        {
+            req->handle = wine_server_obj_handle( handle );
+            ret = wine_server_call( req );
+            initialized = reply->working_set_watch;
+        }
+        SERVER_END_REQ;
+        if (ret) return ret;
+        if (size && size % record_size)
+            return STATUS_INFO_LENGTH_MISMATCH;
+        if (!initialized)
+        {
+            return STATUS_UNSUCCESSFUL;
+        }
+        if (!current) return STATUS_NO_MORE_ENTRIES;
+        count = __atomic_load_n( &ws_watch_count, __ATOMIC_ACQUIRE );
+        if (!count)
+        {
+            return STATUS_NO_MORE_ENTRIES;
+        }
+        full = count >= WS_WATCH_MAX_RECORDS;
+        if (count > WS_WATCH_MAX_RECORDS) count = WS_WATCH_MAX_RECORDS;
+        /* Stored entries are followed by a null-Pc terminator; Va = 1 marks history loss. */
+        total = (count + 1) * record_size;
+        if (size < total)
+        {
+            if (ret_len) *ret_len = total;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (!info) return STATUS_ACCESS_VIOLATION;
+        if (class == ProcessWorkingSetWatchEx)
+        {
+            struct { void *pc; void *va; ULONG_PTR tid; ULONG_PTR flags; } *out = info;
+            for (LONG i = 0; i < count; i++)
+            {
+                out[i].pc    = ws_watch_entries[i].pc;
+                out[i].va    = ws_watch_entries[i].va;
+                out[i].tid   = ws_watch_entries[i].tid;
+                out[i].flags = ws_watch_entries[i].flags;
+            }
+            out[count].pc    = NULL;
+            out[count].va    = full ? (void *)1 : NULL;
+            out[count].tid   = 0;
+            out[count].flags = 0;
+        }
+        else
+        {
+            struct { void *pc; void *va; } *out = info;
+            for (LONG i = 0; i < count; i++)
+            {
+                out[i].pc = ws_watch_entries[i].pc;
+                out[i].va = ws_watch_entries[i].va;
+            }
+            out[count].pc = NULL;
+            out[count].va = full ? (void *)1 : NULL;
+        }
+        __atomic_store_n( &ws_watch_count, 0, __ATOMIC_RELEASE );
+        if (ret_len) *ret_len = total;
+        return STATUS_SUCCESS;
+    }
 
     case ProcessDefaultHardErrorMode:
         len = sizeof(process_error_mode);
@@ -1418,20 +1532,32 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         break;
 
     case ProcessDebugObjectHandle:
+    {
+        HANDLE debug;
+        NTSTATUS copy_status;
+
         len = sizeof(HANDLE);
         if (size && ((ULONG_PTR)info & 3)) return STATUS_DATATYPE_MISALIGNMENT;
-        /* STATUS_ACCESS_VIOLATION is returned on Windows for unaccessible ret_len even if ret_len is
-         * not going to be written. */
+        /* Windows probes ret_len before validating size or the process handle. */
         if (ret_len) *(volatile ULONG *)ret_len |= 0;
         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
         SERVER_START_REQ(get_process_debug_info)
         {
             req->handle = wine_server_obj_handle( handle );
             ret = wine_server_call( req );
-            *(HANDLE *)info = wine_server_ptr_handle( reply->debug );
+            debug = wine_server_ptr_handle( reply->debug );
         }
         SERVER_END_REQ;
-        break;
+        if (ret && ret != STATUS_PORT_NOT_SET) return ret;
+        if ((copy_status = copy_process_debug_handle( info, debug )))
+        {
+            /* A failed copy must release the handle opened for the caller. */
+            if (!ret) NtClose( debug );
+            return copy_status;
+        }
+        if (ret_len) *ret_len = len;
+        return ret;
+    }
 
     case ProcessHandleCount:
         if (size >= 4)
@@ -1742,12 +1868,43 @@ NTSTATUS WINAPI NtWow64QueryInformationProcess64( HANDLE handle, PROCESSINFOCLAS
 /**********************************************************************
  *           NtSetInformationProcess  (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size )
 {
     unsigned int ret = STATUS_SUCCESS;
 
+    TRACE( "NtSetInformationProcess handle=%p class=%d size=%x\n", handle, class, size );
     switch (class)
     {
+    case ProcessWorkingSetWatch:
+    case ProcessWorkingSetWatchEx:
+        /* Native initializes per-process state and ignores info and size. */
+        SERVER_START_REQ( set_process_info )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            req->mask = SET_PROCESS_INFO_WORKING_SET_WATCH;
+            ret = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        if (!ret)
+        {
+            int current = 0;
+            SERVER_START_REQ(get_process_info)
+            {
+                req->handle = wine_server_obj_handle( handle );
+                if (!wine_server_call( req ))
+                    current = reply->pid == (process_id_t)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess;
+            }
+            SERVER_END_REQ;
+            if (current)
+            {
+                __atomic_store_n( &ws_watch_count, 0, __ATOMIC_RELEASE );
+                __atomic_store_n( &ws_watch_active, 1, __ATOMIC_RELEASE );
+                virtual_enable_working_set_watch();
+            }
+        }
+        break;
+
     case ProcessAccessToken:
     {
         const PROCESS_ACCESS_TOKEN *token = info;

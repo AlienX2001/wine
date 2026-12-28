@@ -13,6 +13,7 @@
 @ stub ExReInitializeRundownProtection
 @ stdcall -arch=!i386 ExReleaseFastMutex(ptr)
 @ stdcall -fastcall ExReleaseFastMutexUnsafe(ptr)
+@ stdcall -arch=!i386 ExTryToAcquireFastMutex(ptr)
 @ stdcall -fastcall ExReleaseResourceLite(ptr)
 @ stub ExReleaseRundownProtection
 @ stub ExReleaseRundownProtectionEx
@@ -389,7 +390,7 @@
 @ stub IoDisconnectInterrupt
 @ extern IoDriverObjectType
 @ stub IoEnqueueIrp
-@ stub IoEnumerateDeviceObjectList
+@ stdcall IoEnumerateDeviceObjectList(ptr ptr long ptr)
 @ stub IoFastQueryNetworkAttributes
 @ extern IoFileObjectType
 @ stub IoForwardAndCatchIrp
@@ -442,7 +443,7 @@
 @ stub IoPageRead
 @ stub IoPnPDeliverServicePowerNotification
 @ stdcall IoQueryDeviceDescription(ptr ptr ptr ptr ptr ptr ptr ptr)
-@ stub IoQueryFileDosDeviceName
+@ stdcall IoQueryFileDosDeviceName(ptr ptr)
 @ stub IoQueryFileInformation
 @ stub IoQueryVolumeInformation
 @ stub IoQueueThreadIrp
@@ -528,7 +529,7 @@
 @ stub IoWriteTransferCount
 @ stdcall KdChangeOption(long long ptr long ptr ptr)
 @ extern KdDebuggerEnabled
-@ stub KdDebuggerNotPresent
+@ extern KdDebuggerNotPresent
 @ stdcall KdDisableDebugger()
 @ stdcall KdEnableDebugger()
 @ stub KdEnteredDebugger
@@ -542,6 +543,7 @@
 @ stub KeAcquireInterruptSpinLock
 @ stdcall KeAcquireSpinLockAtDpcLevel(ptr)
 @ stdcall -arch=!i386 KeAcquireSpinLockRaiseToDpc(ptr)
+@ stdcall -arch=x86_64 KeAddProcessorAffinityEx(ptr long)
 @ stub KeAddSystemServiceTable
 @ stdcall KeAlertThread(ptr long)
 @ stdcall KeAreAllApcsDisabled()
@@ -557,6 +559,7 @@
 @ stdcall KeDelayExecutionThread(long long ptr)
 @ stub KeDeregisterBugCheckCallback
 @ stdcall KeDeregisterBugCheckReasonCallback(ptr)
+@ stdcall -arch=x86_64 KeDeregisterNmiCallback(ptr)
 @ stub KeDetachProcess
 @ stub KeDisconnectInterrupt
 @ stdcall KeEnterCriticalRegion()
@@ -566,7 +569,7 @@
 @ stub KeFlushEntireTb
 @ stdcall KeFlushQueuedDpcs()
 @ stdcall -arch=x86_64 KeGetCurrentIrql()
-@ stdcall KeGetCurrentProcessorNumber() NtGetCurrentProcessorNumber
+@ stdcall KeGetCurrentProcessorNumber()
 @ stdcall KeGetCurrentProcessorNumberEx(ptr)
 @ stdcall KeGetCurrentThread()
 @ stub KeGetPreviousMode
@@ -582,6 +585,7 @@
 @ stub KeI386ReleaseLid
 @ stub KeI386SetGdtSelector
 @ stub KeIcacheFlushCount
+@ stdcall -arch=x86_64 KeInitializeAffinityEx(ptr)
 @ stdcall KeInitializeApc(ptr ptr long ptr ptr ptr long ptr)
 @ stdcall KeInitializeDeviceQueue(ptr)
 @ stdcall KeInitializeDpc(ptr ptr ptr)
@@ -633,6 +637,8 @@
 @ stub KeReadStateTimer
 @ stdcall KeRegisterBugCheckCallback(ptr ptr ptr long ptr)
 @ stdcall KeRegisterBugCheckReasonCallback(ptr ptr long ptr)
+@ stdcall -arch=x86_64 KeRegisterNmiCallback(ptr ptr)
+@ stdcall -arch=x86_64 HalSendNMI(ptr)
 @ stub KeReleaseInterruptSpinLock
 @ stub KeReleaseMutant
 @ stdcall KeReleaseMutex(ptr long)
@@ -695,7 +701,7 @@
 @ stub LdrEnumResources
 @ stdcall LdrFindResourceDirectory_U(long ptr long ptr)
 @ stdcall LdrFindResource_U(long ptr long ptr)
-@ stub LpcPortObjectType
+@ extern LpcPortObjectType
 @ stub LpcRequestPort
 @ stub LpcRequestWaitReplyPort
 @ stub LsaCallAuthenticationPackage
@@ -717,6 +723,7 @@
 @ stdcall MmBuildMdlForNonPagedPool(ptr)
 @ stub MmCanFileBeTruncated
 @ stub MmCommitSessionMappedView
+@ stdcall MmCopyMemory(ptr int64 long long ptr)
 @ stdcall MmCopyVirtualMemory(ptr ptr ptr ptr long long ptr)
 @ stub MmCreateMdl
 @ stdcall MmCreateSection(ptr long ptr ptr long long long ptr)
@@ -794,6 +801,8 @@
 @ stdcall NtAllocateUuids(ptr ptr ptr ptr)
 @ stdcall NtAllocateVirtualMemory(long ptr long ptr long long)
 @ extern NtBuildNumber
+@ extern PsLoadedModuleList
+@ extern PsLoadedModuleResource
 @ stdcall NtClose(long)
 @ stdcall NtConnectPort(ptr ptr ptr ptr ptr ptr ptr ptr)
 @ stdcall NtCreateEvent(ptr long ptr long long)
@@ -871,6 +880,7 @@
 @ stub ObQueryObjectAuditingByHandle
 @ stdcall ObReferenceObjectByHandle(long long ptr long ptr ptr)
 @ stdcall ObReferenceObjectByName(ptr long ptr long ptr long ptr ptr)
+@ stdcall ObReferenceObjectSafe(ptr)
 @ stdcall ObReferenceObjectByPointer(ptr long ptr long)
 @ stub ObReferenceSecurityDescriptor
 @ stdcall ObRegisterCallbacks(ptr ptr)
@@ -925,7 +935,7 @@
 @ stub PsGetJobUIRestrictionsClass
 @ stdcall PsGetProcessCreateTimeQuadPart(ptr)
 @ stub PsGetProcessDebugPort
-@ stub PsGetProcessExitProcessCalled
+@ stdcall PsGetProcessExitProcessCalled(ptr)
 @ stub PsGetProcessExitStatus
 @ stub PsGetProcessExitTime
 @ stdcall PsGetProcessId(ptr)
@@ -1138,7 +1148,7 @@
 @ stdcall RtlGetSaclSecurityDescriptor(ptr ptr ptr ptr)
 @ stub RtlGetSetBootStatusData
 @ stdcall RtlGetEnabledExtendedFeatures(int64)
-@ stdcall RtlGetVersion(ptr)
+@ stdcall RtlGetVersion(ptr) wine_RtlGetVersion
 @ stdcall RtlHashUnicodeString(ptr long long ptr)
 @ stdcall RtlIdnToAscii(long wstr long ptr ptr)
 @ stdcall RtlIdnToNameprepUnicode(long wstr long ptr ptr)
@@ -1472,7 +1482,7 @@
 @ stdcall -private ZwOpenProcess(ptr long ptr ptr) NtOpenProcess
 @ stdcall -private ZwOpenProcessToken(long long ptr) NtOpenProcessToken
 @ stdcall -private ZwOpenProcessTokenEx(long long long ptr) NtOpenProcessTokenEx
-@ stdcall ZwOpenSection(ptr long ptr) NtOpenSection
+@ stdcall ZwOpenSection(ptr long ptr)
 @ stdcall -private ZwOpenSymbolicLinkObject(ptr long ptr) NtOpenSymbolicLinkObject
 @ stdcall -private ZwOpenThread(ptr long ptr ptr) NtOpenThread
 @ stdcall -private ZwOpenThreadToken(long long long ptr) NtOpenThreadToken

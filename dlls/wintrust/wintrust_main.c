@@ -655,6 +655,7 @@ static void dump_wintrust_data(WINTRUST_DATA *data)
  *   Trust providers can be found at:
  *   HKLM\SOFTWARE\Microsoft\Cryptography\Providers\Trust\
  */
+/* This function has been derived by reversing wintrust.dll using Ghidra. */
 LONG WINAPI WinVerifyTrust( HWND hwnd, GUID *ActionID, LPVOID ActionData )
 {
     static const GUID unknown = { 0xC689AAB8, 0x8E78, 0x11D0, { 0x8C,0x47,
@@ -709,7 +710,7 @@ LONG WINAPI WinVerifyTrust( HWND hwnd, GUID *ActionID, LPVOID ActionData )
         }
     }
 
-    if (err) SetLastError(err);
+    SetLastError(err);
     TRACE("returning %08lx\n", err);
     return err;
 }

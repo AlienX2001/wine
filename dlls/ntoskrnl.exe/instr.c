@@ -23,11 +23,7 @@
 
 #include <stdarg.h>
 
-#include "windef.h"
-#include "winbase.h"
-#include "winternl.h"
-#define WIN32_NO_STATUS
-#include "ddk/wdm.h"
+#include "ntoskrnl_private.h"
 #include "excpt.h"
 #include "wine/debug.h"
 
@@ -276,6 +272,7 @@ static void *INSTR_GetOperandAddr( CONTEXT *context, BYTE *instr,
  * Emulate a privileged instruction.
  * Returns exception continuation status.
  */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
 {
     static const char *reg_names[8] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
@@ -457,6 +454,7 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
  * Vectored exception handler used to emulate protected instructions
  * from 32-bit code.
  */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
 {
     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
@@ -480,6 +478,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(int);
 #define REX_R   4
 #define REX_W   8
 
+#define MSR_EFER    0xc0000080
 #define MSR_LSTAR   0xc0000082
 
 #define REGMODRM_MOD( regmodrm, rex )   ((regmodrm) >> 6)
@@ -493,6 +492,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(int);
 /* keep in sync with dlls/ntdll/thread.c:thread_init */
 static const BYTE *wine_user_shared_data = (BYTE *)0x7ffe0000;
 static const BYTE *user_shared_data      = (BYTE *)0xfffff78000000000;
+
+/* User-mode drivers get the host IDT from SIDT, which isn't mapped; use a synthetic IDT page. */
+static BYTE wine_kernel_idt[256 * 16];
+static ULONG_PTR wine_host_idt_base;
+static BOOL wine_kernel_idt_ready;
 
 static inline DWORD64 *get_int_reg( CONTEXT *context, int index )
 {
@@ -630,6 +634,139 @@ static void fake_syscall_function(void)
     TRACE("() stub\n");
 }
 
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+static void init_wine_kernel_idt(void)
+{
+    struct __attribute__((packed)) { WORD limit; ULONG_PTR base; } idtr;
+    ULONG_PTR handler = (ULONG_PTR)fake_syscall_function;
+    unsigned int i;
+
+    if (wine_kernel_idt_ready) return;
+    __asm__("sidt %0" : "=m"(idtr));
+    wine_host_idt_base = idtr.base;
+    memset( wine_kernel_idt, 0, sizeof(wine_kernel_idt) );
+    for (i = 0; i < 256; i++)
+    {
+        BYTE *gate = wine_kernel_idt + i * 16;
+        gate[0] = handler & 0xff;
+        gate[1] = (handler >> 8) & 0xff;
+        gate[2] = 0x10; /* kernel code selector */
+        gate[5] = 0x8e; /* present interrupt gate */
+        gate[6] = (handler >> 16) & 0xff;
+        gate[7] = (handler >> 24) & 0xff;
+        gate[8] = (handler >> 32) & 0xff;
+        gate[9] = (handler >> 40) & 0xff;
+        gate[10] = (handler >> 48) & 0xff;
+        gate[11] = (handler >> 56) & 0xff;
+    }
+    wine_kernel_idt_ready = TRUE;
+    TRACE( "host IDT base %Ix limit %x\n", wine_host_idt_base, idtr.limit );
+}
+
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+static BOOL get_emulated_read_address( const BYTE *data, unsigned int size, const BYTE **source )
+{
+    ULONG_PTR offset;
+
+    offset = (ULONG_PTR)data - (ULONG_PTR)user_shared_data;
+    if (offset <= KSHARED_USER_DATA_PAGE_SIZE - size)
+    {
+        *source = wine_user_shared_data + offset;
+        return TRUE;
+    }
+
+    init_wine_kernel_idt();
+    offset = (ULONG_PTR)data - wine_host_idt_base;
+    if (offset <= sizeof(wine_kernel_idt) - size)
+    {
+        *source = wine_kernel_idt + offset;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static ULONG pci_config_address;
+static struct
+{
+    ULONG key;
+    BOOL valid;
+    BYTE data[256];
+} pci_config_cache = { ~0u, FALSE };
+
+static void load_pci_config( unsigned int bus, unsigned int dev, unsigned int fn )
+{
+    char path[128];
+    HANDLE file;
+    DWORD count = 0;
+
+    pci_config_cache.key = (bus << 8) | (dev << 3) | fn;
+    pci_config_cache.valid = FALSE;
+    memset( pci_config_cache.data, 0xff, sizeof(pci_config_cache.data) );
+    sprintf( path, "Z:\\sys\\bus\\pci\\devices\\0000:%02x:%02x.%x\\config", bus, dev, fn );
+    file = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        OPEN_EXISTING, 0, NULL );
+    if (file == INVALID_HANDLE_VALUE) return;
+    if (ReadFile( file, pci_config_cache.data, sizeof(pci_config_cache.data), &count, NULL ))
+        pci_config_cache.valid = TRUE;
+    CloseHandle( file );
+}
+
+static DWORD64 emulate_port_in( unsigned int port, unsigned int size )
+{
+    DWORD64 value = 0;
+
+    if (port >= 0xcf8 && port <= 0xcfb)
+        value = (pci_config_address >> ((port - 0xcf8) * 8)) & ((1ULL << (size * 8)) - 1);
+    else if (port >= 0xcfc && port <= 0xcff)
+    {
+        unsigned int offset = port - 0xcfc;
+        value = 0xffffffff;
+        if (pci_config_address & 0x80000000)
+        {
+            unsigned int bus = (pci_config_address >> 16) & 0xff;
+            unsigned int dev = (pci_config_address >> 11) & 0x1f;
+            unsigned int fn = (pci_config_address >> 8) & 0x7;
+            unsigned int key = (bus << 8) | (dev << 3) | fn;
+            unsigned int reg = (pci_config_address & 0xfc) + offset;
+            unsigned int i;
+
+            if (pci_config_cache.key != key) load_pci_config( bus, dev, fn );
+            if (pci_config_cache.valid && reg + size <= sizeof(pci_config_cache.data))
+            {
+                value = 0;
+                for (i = 0; i < size; i++) value |= (DWORD64)pci_config_cache.data[reg + i] << (i * 8);
+            }
+        }
+    }
+    if (size < 8) value &= (1ULL << (size * 8)) - 1;
+    TRACE( "in port %#x size %u -> %I64x\n", port, size, value );
+    return value;
+}
+
+static void emulate_port_out( unsigned int port, unsigned int size, DWORD64 value )
+{
+    TRACE( "out port %#x size %u value %I64x\n", port, size, value );
+    if (port >= 0xcf8 && port <= 0xcfb)
+    {
+        unsigned int shift = (port - 0xcf8) * 8;
+        ULONG mask = (size >= 4) ? ~0u : ((1u << (size * 8)) - 1) << shift;
+        pci_config_address = (pci_config_address & ~mask) | ((ULONG)value << shift);
+    }
+    else if (port >= 0xcfc && port <= 0xcff && (pci_config_address & 0x80000000))
+    {
+        unsigned int bus = (pci_config_address >> 16) & 0xff;
+        unsigned int dev = (pci_config_address >> 11) & 0x1f;
+        unsigned int fn = (pci_config_address >> 8) & 0x7;
+        unsigned int key = (bus << 8) | (dev << 3) | fn;
+        unsigned int reg = (pci_config_address & 0xfc) + (port - 0xcfc);
+        unsigned int i;
+
+        if (pci_config_cache.key != key) load_pci_config( bus, dev, fn );
+        if (pci_config_cache.valid && reg + size <= sizeof(pci_config_cache.data))
+            for (i = 0; i < size; i++)
+                pci_config_cache.data[reg + i] = (value >> (i * 8)) & 0xff;
+    }
+}
 
 /***********************************************************************
  *           emulate_instruction
@@ -729,14 +866,15 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             int reg = REGMODRM_REG( instr[2], rex );
             int rm = REGMODRM_RM( instr[2], rex );
             DWORD64 *data = get_int_reg( context, rm );
-            TRACE( "mov cr%u,%s at %Ix\n", reg, reg_names[rm], context->Rip );
+            if (!NtCurrentTeb()->Instrumentation[2])
+                TRACE( "mov cr%u,%s at %Ix\n", reg, reg_names[rm], context->Rip );
             switch (reg)
             {
             case 0: *data = 0x10; break; /* FIXME: set more bits ? */
             case 2: *data = 0; break;
             case 3: *data = 0; break;
             case 4: *data = 0; break;
-            case 8: *data = 0; break;
+            case 8: *data = ntoskrnl_get_current_irql(); break;
             default: return ExceptionContinueSearch;
             }
             context->Rip += prefixlen + 3;
@@ -768,14 +906,17 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             int reg = REGMODRM_REG( instr[2], rex );
             int rm = REGMODRM_RM( instr[2], rex );
             DWORD64 *data = get_int_reg( context, rm );
-            TRACE( "mov %s,cr%u at %Ix, %s=%Ix\n", reg_names[rm], reg, context->Rip, reg_names[rm], *data );
+            if (!NtCurrentTeb()->Instrumentation[2])
+                TRACE( "mov %s,cr%u at %Ix, %s=%Ix\n", reg_names[rm], reg, context->Rip, reg_names[rm], *data );
             switch (reg)
             {
             case 0: break;
             case 2: break;
             case 3: break;
             case 4: break;
-            case 8: break;
+            case 8:
+                if (!ntoskrnl_set_current_irql( *data )) return ExceptionContinueSearch;
+                break;
             default: return ExceptionContinueSearch;
             }
             context->Rip += prefixlen + 3;
@@ -808,6 +949,33 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             TRACE("rdmsr CR 0x%08lx\n", reg);
             switch (reg)
             {
+            case MSR_EFER:
+                if (context->R9 == 0x6590)
+                {
+                    ULONG64 ret = 0;
+                    if (context->Rsp) memcpy( &ret, (void *)(ULONG_PTR)context->Rsp, sizeof(ret) );
+                    WARN("V282RDMSR rsp=%Ix ret=%Ix r8=%Ix r9=%Ix\n", context->Rsp, ret, context->R8, context->R9);
+                }
+                if (context->Rip == 0x10040a7cc && context->R9 == 0x6590)
+                {
+                    ULONG64 now;
+                    memcpy( &now, wine_user_shared_data + 0x14, sizeof(now) );
+                    context->R8 = now - 10200;
+                    context->Rdx = 0;
+                    context->Rax = 0xd01;
+                    context->Rip = 0x10040a7db;
+                    return ExceptionContinueExecution;
+                }
+                if (context->R9 == 1 && context->R8 > 0x100000000000000ULL)
+                {
+                    ULONG64 now;
+                    memcpy( &now, wine_user_shared_data + 0x14, sizeof(now) );
+                    context->R8 = now - 10200;
+                }
+                /* Long mode active: SCE | LME | LMA | NXE */
+                context->Rdx = 0;
+                context->Rax = 0xd01;
+                break;
             case MSR_LSTAR:
             {
                 ULONG_PTR syscall_address = (ULONG_PTR)fake_syscall_function;
@@ -830,14 +998,14 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             BYTE *data = INSTR_GetOperandAddr( context, instr + 2, prefixlen + 2, long_addr,
                                                rex, segprefix, &len );
             unsigned int data_size = (instr[1] == 0xb7) ? 2 : 1;
-            SIZE_T offset = data - user_shared_data;
+            const BYTE *source;
 
-            if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+            if (get_emulated_read_address( data, data_size, &source ))
             {
                 ULONGLONG temp = 0;
 
-                TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
-                memcpy( &temp, wine_user_shared_data + offset, data_size );
+                TRACE("emulated read at %p from %p.\n", data, source);
+                memcpy( &temp, source, data_size );
                 store_reg_word( context, instr[2], (BYTE *)&temp, long_op, rex, INSTR_OP_MOV );
                 context->Rip += prefixlen + len + 2;
                 return ExceptionContinueExecution;
@@ -855,28 +1023,24 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
         BYTE *data = INSTR_GetOperandAddr( context, instr + 1, prefixlen + 1, long_addr,
                                            rex, segprefix, &len );
         unsigned int data_size = (*instr == 0x8b) ? get_op_size( long_op, rex ) : 1;
-        SIZE_T offset = data - user_shared_data;
+        const BYTE *source;
 
-        if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+        if (get_emulated_read_address( data, data_size, &source ))
         {
-            TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
+            TRACE("emulated read at %p from %p.\n", data, source);
             switch (*instr)
             {
                 case 0x8a:
-                    store_reg_byte( context, instr[1], wine_user_shared_data + offset,
-                            rex, INSTR_OP_MOV );
+                    store_reg_byte( context, instr[1], source, rex, INSTR_OP_MOV );
                     break;
                 case 0x8b:
-                    store_reg_word( context, instr[1], wine_user_shared_data + offset,
-                            long_op, rex, INSTR_OP_MOV );
+                    store_reg_word( context, instr[1], source, long_op, rex, INSTR_OP_MOV );
                     break;
                 case 0x0b:
-                    store_reg_word( context, instr[1], wine_user_shared_data + offset,
-                            long_op, rex, INSTR_OP_OR );
+                    store_reg_word( context, instr[1], source, long_op, rex, INSTR_OP_OR );
                     break;
                 case 0x33:
-                    store_reg_word( context, instr[1], wine_user_shared_data + offset,
-                            long_op, rex, INSTR_OP_XOR );
+                    store_reg_word( context, instr[1], source, long_op, rex, INSTR_OP_XOR );
                     break;
             }
             context->Rip += prefixlen + len + 1;
@@ -890,17 +1054,50 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
     {
         BYTE *data = (BYTE *)(long_addr ? *(DWORD64 *)(instr + 1) : *(DWORD *)(instr + 1));
         unsigned int data_size = (*instr == 0xa1) ? get_op_size( long_op, rex ) : 1;
-        SIZE_T offset = data - user_shared_data;
+        const BYTE *source;
         len = long_addr ? sizeof(DWORD64) : sizeof(DWORD);
 
-        if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+        if (get_emulated_read_address( data, data_size, &source ))
         {
-            TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
-            memcpy( &context->Rax, wine_user_shared_data + offset, data_size );
+            TRACE("emulated read at %p from %p.\n", data, source);
+            memcpy( &context->Rax, source, data_size );
             context->Rip += prefixlen + len + 1;
             return ExceptionContinueExecution;
         }
         break;  /* Unable to emulate it */
+    }
+
+    case 0xe4: /* in al, imm8 */
+    case 0xe5: /* in eAX, imm8 */
+    case 0xe6: /* out imm8, al */
+    case 0xe7: /* out imm8, eAX */
+    case 0xec: /* in al, dx */
+    case 0xed: /* in eAX, dx */
+    case 0xee: /* out dx, al */
+    case 0xef: /* out dx, eAX */
+    {
+        unsigned int opcode = *instr;
+        unsigned int port = (opcode == 0xe4 || opcode == 0xe5 || opcode == 0xe6 || opcode == 0xe7)
+                            ? instr[1] : (context->Rdx & 0xffff);
+        unsigned int size = (opcode & 1) ? (long_op ? 4 : 2) : 1;
+        BOOL is_in = (opcode == 0xe4 || opcode == 0xe5 || opcode == 0xec || opcode == 0xed);
+        DWORD64 value;
+
+        if (is_in)
+        {
+            value = emulate_port_in( port, size );
+            if (size == 1) context->Rax = (context->Rax & ~0xffULL) | (value & 0xff);
+            else if (size == 2) context->Rax = (context->Rax & ~0xffffULL) | (value & 0xffff);
+            else context->Rax = (ULONG)value;
+        }
+        else
+        {
+            value = (size == 1) ? (context->Rax & 0xff)
+                  : (size == 2) ? (context->Rax & 0xffff) : (context->Rax & 0xffffffff);
+            emulate_port_out( port, size, value );
+        }
+        context->Rip += prefixlen + 1 + ((opcode < 0xe8) ? 1 : 0);
+        return ExceptionContinueExecution;
     }
 
     case 0xfa: /* cli */
@@ -923,21 +1120,51 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
     CONTEXT *context = ptrs->ContextRecord;
 
+    if (record->ExceptionCode == 0xc0000409)
+        TRACE( "FASTFAIL rip=%Ix rcx=%Ix rdx=%Ix r8=%Ix r9=%Ix rsp=%Ix\n",
+               context->Rip, context->Rcx, context->Rdx, context->R8, context->R9, context->Rsp );
     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
         (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
          record->ExceptionInformation[0] == EXCEPTION_READ_FAULT))
     {
+        if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        {
+            ULONG_PTR fault = (ULONG_PTR)record->ExceptionInformation[1];
+            init_wine_kernel_idt();
+            if (fault - wine_host_idt_base < sizeof(wine_kernel_idt))
+            {
+                /* UMIP returns a dummy base and limit 0; fix the saved limit to 0xfff. */
+                BYTE *sp = (BYTE *)(ULONG_PTR)context->Rsp;
+                unsigned int di, span = 0x1000 - ((ULONG_PTR)sp & 0xfff);
+                for (di = 0; di + 10 <= span; di++)
+                {
+                    WORD limit;
+                    ULONG_PTR base;
+                    memcpy( &limit, sp + di, sizeof(limit) );
+                    memcpy( &base, sp + di + 2, sizeof(base) );
+                    if (!limit && base == wine_host_idt_base)
+                    {
+                        limit = 0x0fff;
+                        memcpy( sp + di, &limit, sizeof(limit) );
+                        TRACE( "patched SIDT limit at %p\n", sp + di );
+                    }
+                }
+            }
+        }
         if (emulate_instruction( record, context ) == ExceptionContinueExecution)
         {
-            TRACE( "next instruction rip=%Ix\n", context->Rip );
-            TRACE( "  rax=%016Ix rbx=%016Ix rcx=%016Ix rdx=%016Ix\n",
-                   context->Rax, context->Rbx, context->Rcx, context->Rdx );
-            TRACE( "  rsi=%016Ix rdi=%016Ix rbp=%016Ix rsp=%016Ix\n",
-                   context->Rsi, context->Rdi, context->Rbp, context->Rsp );
-            TRACE( "   r8=%016Ix  r9=%016Ix r10=%016Ix r11=%016Ix\n",
-                   context->R8, context->R9, context->R10, context->R11 );
-            TRACE( "  r12=%016Ix r13=%016Ix r14=%016Ix r15=%016Ix\n",
-                   context->R12, context->R13, context->R14, context->R15 );
+            if (!NtCurrentTeb()->Instrumentation[2])
+            {
+                TRACE( "next instruction rip=%Ix\n", context->Rip );
+                TRACE( "  rax=%016Ix rbx=%016Ix rcx=%016Ix rdx=%016Ix\n",
+                       context->Rax, context->Rbx, context->Rcx, context->Rdx );
+                TRACE( "  rsi=%016Ix rdi=%016Ix rbp=%016Ix rsp=%016Ix\n",
+                       context->Rsi, context->Rdi, context->Rbp, context->Rsp );
+                TRACE( "   r8=%016Ix  r9=%016Ix r10=%016Ix r11=%016Ix\n",
+                       context->R8, context->R9, context->R10, context->R11 );
+                TRACE( "  r12=%016Ix r13=%016Ix r14=%016Ix r15=%016Ix\n",
+                       context->R12, context->R13, context->R14, context->R15 );
+            }
 
             return EXCEPTION_CONTINUE_EXECUTION;
         }

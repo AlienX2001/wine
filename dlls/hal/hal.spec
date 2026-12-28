@@ -47,6 +47,7 @@
 @ stub HalReadDmaCounter
 @ stub HalReportResourceUsage
 @ stub HalRequestIpi
+@ stdcall -arch=x86_64 HalSendNMI(ptr) ntoskrnl.exe.HalSendNMI
 @ stub HalReturnToFirmware
 @ stub HalSetBusData
 @ stub HalSetBusDataByOffset

@@ -572,13 +572,15 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         SERVER_START_REQ( get_token_default_dacl )
         {
             TOKEN_DEFAULT_DACL *default_dacl = info;
-            ACL *acl = (ACL *)(default_dacl + 1);
+            ACL *acl = length >= sizeof(*default_dacl) ? (ACL *)(default_dacl + 1) : NULL;
             DWORD acl_len = length < sizeof(TOKEN_DEFAULT_DACL) ? 0 : length - sizeof(TOKEN_DEFAULT_DACL);
 
             req->handle = wine_server_obj_handle( token );
             wine_server_set_reply( req, acl, acl_len );
             status = wine_server_call( req );
             if (retlen) *retlen = reply->acl_len + sizeof(TOKEN_DEFAULT_DACL);
+            if (status == STATUS_SUCCESS && length < sizeof(*default_dacl))
+                status = STATUS_BUFFER_TOO_SMALL;
             if (status == STATUS_SUCCESS)
             {
                 if (reply->acl_len)

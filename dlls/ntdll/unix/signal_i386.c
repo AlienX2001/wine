@@ -1906,7 +1906,7 @@ static BOOL handle_syscall_fault( ucontext_t *sigcontext, void *stack_ptr,
         TRACE( "returning to handler\n" );
         /* push stack frame for calling longjmp */
         stack = stack_ptr;
-        *(--stack) = 1;
+        *(--stack) = rec->ExceptionCode;
         *(--stack) = (DWORD)ntdll_get_thread_data()->jmp_buf;
         *(--stack) = 0xdeadbabe;  /* return address */
         ESP_sig(sigcontext) = (DWORD)stack;

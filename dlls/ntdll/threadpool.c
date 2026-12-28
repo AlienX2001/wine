@@ -191,6 +191,9 @@ struct threadpool_object
             /* information about the wait object, locked via waitqueue.cs */
             struct waitqueue_bucket *bucket;
             BOOL            wait_pending;
+            BOOL            wait_active;
+            BOOL            wait_retiring;
+            RTL_CONDITION_VARIABLE wait_retired;
             struct list     wait_entry;
             ULONGLONG       timeout;
             HANDLE          handle;
@@ -368,6 +371,7 @@ static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
 static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
 static BOOL tp_object_release( struct threadpool_object *object );
+static void tp_wait_close_duped_handle( struct threadpool_object *wait );
 static struct threadpool *default_threadpool = NULL;
 
 static BOOL array_reserve(void **elements, unsigned int *capacity, unsigned int count, unsigned int size)
@@ -823,6 +827,7 @@ NTSTATUS WINAPI RtlCreateTimerQueue(PHANDLE NewTimerQueue)
  *  Success: STATUS_SUCCESS if synchronous, STATUS_PENDING if not.
  *  Failure: Any NTSTATUS code.
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI RtlDeleteTimerQueueEx(HANDLE TimerQueue, HANDLE CompletionEvent)
 {
     struct timer_queue *q = TimerQueue;
@@ -865,6 +870,17 @@ NTSTATUS WINAPI RtlDeleteTimerQueueEx(HANDLE TimerQueue, HANDLE CompletionEvent)
 
     NtClose(thread);
     return status;
+}
+
+/***********************************************************************
+ *              RtlDeleteTimerQueue   (NTDLL.@)
+ *
+ * Deletes a timer queue without waiting for pending callbacks.
+ */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
+NTSTATUS WINAPI RtlDeleteTimerQueue(HANDLE TimerQueue)
+{
+    return RtlDeleteTimerQueueEx(TimerQueue, NULL);
 }
 
 static struct timer_queue *get_timer_queue(HANDLE TimerQueue)
@@ -1248,13 +1264,15 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     LONG update_serials[MAXIMUM_WAITQUEUE_OBJECTS];
     HANDLE handles[MAXIMUM_WAITQUEUE_OBJECTS + 1];
     struct waitqueue_bucket *bucket = param;
-    struct threadpool_object *wait, *next;
+    struct threadpool_object *wait;
     LARGE_INTEGER now, timeout;
-    DWORD num_handles;
+    DWORD i, num_handles, num_expired;
+    BOOL fsync;
     NTSTATUS status;
 
     TRACE( "starting wait queue thread\n" );
     set_thread_name(L"wine_threadpool_waitqueue");
+    fsync = !WINE_UNIX_CALL( unix_fsync_waitqueue_wait, NULL );
 
     RtlEnterCriticalSection( &waitqueue.cs );
 
@@ -1262,14 +1280,27 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     {
         NtQuerySystemTime( &now );
         timeout.QuadPart = MAXLONGLONG;
-        num_handles = 0;
+        num_expired = 0;
 
-        LIST_FOR_EACH_ENTRY_SAFE( wait, next, &bucket->waiting, struct threadpool_object,
-                                  u.wait.wait_entry )
+        /* Inline callbacks can remove or rearm waits before the next kernel wait. */
+        LIST_FOR_EACH_ENTRY( wait, &bucket->waiting, struct threadpool_object, u.wait.wait_entry )
         {
             assert( wait->type == TP_OBJECT_TYPE_WAIT );
             assert( wait->u.wait.wait_pending );
-            if (wait->u.wait.timeout <= now.QuadPart)
+            if (!wait->u.wait.wait_retiring && wait->u.wait.timeout <= now.QuadPart)
+            {
+                assert( num_expired < MAXIMUM_WAITQUEUE_OBJECTS );
+                InterlockedIncrement( &wait->refcount );
+                objects[num_expired] = wait;
+                update_serials[num_expired++] = wait->update_serial;
+            }
+        }
+
+        for (i = 0; i < num_expired; i++)
+        {
+            wait = objects[i];
+            if (wait->u.wait.bucket == bucket && wait->u.wait.wait_pending && !wait->u.wait.wait_retiring &&
+                wait->update_serial == update_serials[i] && wait->u.wait.timeout <= now.QuadPart)
             {
                 /* Wait object timed out. */
                 if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
@@ -1280,30 +1311,33 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 }
                 if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                 {
-                    InterlockedIncrement( &wait->refcount );
                     wait->num_pending_callbacks++;
                     RtlEnterCriticalSection( &wait->pool->cs );
                     tp_object_execute( wait, TRUE );
                     RtlLeaveCriticalSection( &wait->pool->cs );
-                    tp_object_release( wait );
                 }
                 else tp_object_submit( wait, FALSE );
             }
-            else
-            {
-                if (wait->u.wait.timeout < timeout.QuadPart)
-                    timeout.QuadPart = wait->u.wait.timeout;
+            RtlLeaveCriticalSection( &waitqueue.cs );
+            tp_object_release( wait );
+            RtlEnterCriticalSection( &waitqueue.cs );
+        }
 
-                assert( num_handles < MAXIMUM_WAITQUEUE_OBJECTS );
-                InterlockedIncrement( &wait->refcount );
-                objects[num_handles] = wait;
-                /* NtWaitForMultipleObjects() fails if any invalid handles are passed, and one invalid handle
-                 * should not affect other waiting items. The calling app is allowed to close waitable timer
-                 * handles immediately after submission, so we need a duplicate for those in particular. */
-                handles[num_handles] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
-                update_serials[num_handles] = wait->update_serial;
-                num_handles++;
-            }
+        num_handles = 0;
+        LIST_FOR_EACH_ENTRY( wait, &bucket->waiting, struct threadpool_object, u.wait.wait_entry )
+        {
+            if (wait->u.wait.wait_retiring || wait->u.wait.timeout <= now.QuadPart) continue;
+
+            if (wait->u.wait.timeout < timeout.QuadPart)
+                timeout.QuadPart = wait->u.wait.timeout;
+
+            assert( num_handles < MAXIMUM_WAITQUEUE_OBJECTS );
+            InterlockedIncrement( &wait->refcount );
+            objects[num_handles] = wait;
+            /* Waitable timer handles may be closed before the wait runs; keep a duplicate. */
+            handles[num_handles] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
+            update_serials[num_handles] = wait->update_serial;
+            num_handles++;
         }
 
         if (!bucket->objcount)
@@ -1321,10 +1355,26 @@ static void CALLBACK waitqueue_thread_proc( void *param )
         }
         else
         {
+            struct fsync_waitqueue_params params = {num_handles + 1, bucket->alertable, handles, &timeout};
+
             handles[num_handles] = bucket->update_event;
+            if (fsync)
+                for (i = 0; i < num_handles; i++) objects[i]->u.wait.wait_active = TRUE;
             RtlLeaveCriticalSection( &waitqueue.cs );
-            status = NtWaitForMultipleObjects( num_handles + 1, handles, WaitAny, bucket->alertable, &timeout );
+            if (fsync) status = WINE_UNIX_CALL( unix_fsync_waitqueue_wait, &params );
+            else status = NtWaitForMultipleObjects( num_handles + 1, handles, WaitAny, bucket->alertable, &timeout );
             RtlEnterCriticalSection( &waitqueue.cs );
+
+            if (fsync)
+            {
+                for (i = 0; i < num_handles; i++)
+                {
+                    wait = objects[i];
+                    wait->u.wait.wait_active = FALSE;
+                    if (wait->u.wait.wait_retiring)
+                        RtlWakeConditionVariable( &wait->u.wait.wait_retired );
+                }
+            }
 
             if (status >= STATUS_WAIT_0 && status < STATUS_WAIT_0 + num_handles)
             {
@@ -1357,12 +1407,13 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 }
             }
 
-            /* Release temporary references to wait objects. */
-            while (num_handles)
+            if (num_handles || (fsync && status == STATUS_USER_APC))
             {
-                wait = objects[--num_handles];
-                assert( wait->type == TP_OBJECT_TYPE_WAIT );
-                tp_object_release( wait );
+                /* Releasing the last reference can unload a DLL. */
+                RtlLeaveCriticalSection( &waitqueue.cs );
+                while (num_handles) tp_object_release( objects[--num_handles] );
+                if (fsync && status == STATUS_USER_APC) NtTestAlert();
+                RtlEnterCriticalSection( &waitqueue.cs );
             }
         }
 
@@ -1439,6 +1490,9 @@ static NTSTATUS tp_waitqueue_lock( struct threadpool_object *wait )
     wait->u.wait.signaled       = 0;
     wait->u.wait.bucket         = NULL;
     wait->u.wait.wait_pending   = FALSE;
+    wait->u.wait.wait_active    = FALSE;
+    wait->u.wait.wait_retiring  = FALSE;
+    RtlInitializeConditionVariable( &wait->u.wait.wait_retired );
     wait->u.wait.timeout        = 0;
     wait->u.wait.handle         = NULL;
     wait->u.wait.duped_handle   = NULL;
@@ -1507,11 +1561,20 @@ out:
 /***********************************************************************
  *           tp_waitqueue_unlock    (internal)
  */
-static void tp_waitqueue_unlock( struct threadpool_object *wait )
+static void tp_waitqueue_unlock( struct threadpool_object *wait, BOOL synchronize )
 {
     assert( wait->type == TP_OBJECT_TYPE_WAIT );
 
     RtlEnterCriticalSection( &waitqueue.cs );
+    if (synchronize && wait->u.wait.wait_active)
+    {
+        /* Keep this wait in the snapshot until it returns and exclude it afterwards. */
+        wait->u.wait.wait_retiring = TRUE;
+        NtSetEvent( wait->u.wait.bucket->update_event, NULL );
+        do RtlSleepConditionVariableCS( &wait->u.wait.wait_retired, &waitqueue.cs, NULL );
+        while (wait->u.wait.wait_active);
+    }
+    if (synchronize) tp_wait_close_duped_handle( wait );
     if (wait->u.wait.bucket)
     {
         struct waitqueue_bucket *bucket = wait->u.wait.bucket;
@@ -2117,7 +2180,7 @@ static void tp_object_prepare_shutdown( struct threadpool_object *object )
     if (object->type == TP_OBJECT_TYPE_TIMER)
         tp_timerqueue_unlock( object );
     else if (object->type == TP_OBJECT_TYPE_WAIT)
-        tp_waitqueue_unlock( object );
+        tp_waitqueue_unlock( object, FALSE );
     else if (object->type == TP_OBJECT_TYPE_IO)
         tp_ioqueue_unlock( object );
 }
@@ -3348,6 +3411,7 @@ NTSTATUS WINAPI RtlRegisterWait( HANDLE *out, HANDLE handle, RTL_WAITORTIMERCALL
  *  Success: STATUS_SUCCESS.
  *  Failure: Any NTSTATUS code.
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI RtlDeregisterWaitEx( HANDLE handle, HANDLE event )
 {
     struct threadpool_object *object = handle;
@@ -3357,7 +3421,8 @@ NTSTATUS WINAPI RtlDeregisterWaitEx( HANDLE handle, HANDLE event )
 
     if (!object) return STATUS_INVALID_HANDLE;
 
-    TpSetWait( (TP_WAIT *)object, NULL, NULL );
+    if (event) TpSetWait( (TP_WAIT *)object, NULL, NULL );
+    else tp_waitqueue_unlock( object, TRUE );
 
     if (event == INVALID_HANDLE_VALUE) TpWaitForWait( (TP_WAIT *)object, TRUE );
     else

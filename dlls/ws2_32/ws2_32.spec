@@ -105,19 +105,19 @@
 @ stdcall WSARecvDisconnect(long ptr)
 @ stdcall WSARecvFrom(long ptr long ptr ptr ptr ptr ptr ptr ) 
 @ stdcall WSARemoveServiceClass(ptr)
-@ stdcall WSAResetEvent(long) kernel32.ResetEvent
+@ stdcall WSAResetEvent(long)
 @ stdcall WSASend(long ptr long ptr long ptr ptr)
 @ stdcall WSASendDisconnect(long ptr)
 @ stdcall WSASendMsg(long ptr long ptr ptr ptr)
 @ stdcall WSASendTo(long ptr long ptr long ptr long ptr ptr)
-@ stdcall WSASetEvent(long) kernel32.SetEvent
+@ stdcall WSASetEvent(long)
 @ stdcall WSASetServiceA(ptr long long)
 @ stdcall WSASetServiceW(ptr long long)
 @ stdcall WSASocketA(long long long ptr long long)
 @ stdcall WSASocketW(long long long ptr long long)
 @ stdcall WSAStringToAddressA(str long ptr ptr ptr)
 @ stdcall WSAStringToAddressW(wstr long ptr ptr ptr)
-@ stdcall WSAWaitForMultipleEvents(long ptr long long long) kernel32.WaitForMultipleObjectsEx
+@ stdcall WSAWaitForMultipleEvents(long ptr long long long)
 @ stdcall WSCDeinstallProvider(ptr ptr)
 @ stdcall WSCEnableNSProvider(ptr long)
 @ stdcall WSCEnumProtocols(ptr ptr ptr ptr)

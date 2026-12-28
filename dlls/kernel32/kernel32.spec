@@ -192,7 +192,7 @@
 # @ stub BasepAnsiStringToDynamicUnicodeString
 # @ stub BasepCheckAppCompat
 # @ stub BasepCheckBadapp
-# @ stub BasepCheckWinSaferRestrictions
+@ stdcall -arch=x86_64 BasepCheckWinSaferRestrictions(ptr wstr ptr ptr)
 # @ stub BasepFreeActivationContextActivationBlock
 # @ stub BasepFreeAppCompatData
 # @ stub BasepMapModuleHandle

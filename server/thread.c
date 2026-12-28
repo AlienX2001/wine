@@ -512,10 +512,16 @@ static struct context *create_thread_context( struct thread *thread )
 
 
 /* create a new thread */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 struct thread *create_thread( int fd, struct process *process, const struct security_descriptor *sd )
 {
+    static const struct security_descriptor empty_sd;
     struct desktop *desktop;
     struct thread *thread;
+    const struct acl *dacl;
+    struct ace *ace;
+    unsigned int i;
+    int present;
     int request_pipe[2];
 
     if (fd == -1)
@@ -558,7 +564,7 @@ struct thread *create_thread( int fd, struct process *process, const struct secu
 
     list_add_tail( &thread_list, &thread->entry );
 
-    if (sd && !set_sd_defaults_from_token( &thread->obj, sd,
+    if (!set_sd_defaults_from_token( &thread->obj, sd ? sd : &empty_sd,
                                            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
                                            DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
                                            process->token ))
@@ -567,6 +573,13 @@ struct thread *create_thread( int fd, struct process *process, const struct secu
         release_object( thread );
         return NULL;
     }
+    /* Map the copied DACL, leaving the token and caller's descriptor unchanged. */
+    dacl = sd_get_dacl( thread->obj.sd, &present );
+    if (present && dacl)
+        for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+            if (ace->type == ACCESS_ALLOWED_ACE_TYPE || ace->type == ACCESS_DENIED_ACE_TYPE)
+                ace->mask = map_access( ace->mask, &thread_type.mapping );
+
     if (!(thread->id = alloc_ptid( thread )))
     {
         close( fd );

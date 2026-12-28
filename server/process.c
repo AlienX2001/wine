@@ -77,6 +77,34 @@ static int shutdown_stage;  /* current stage in the shutdown process */
 
 static const WCHAR process_name[] = {'P','r','o','c','e','s','s'};
 
+/* Optional process lifecycle trace (WINE_PROCESS_EXIT_STATUS_TRACE). */
+static int process_exit_status_trace_enabled(void)
+{
+    static int enabled = -1;
+    const char *value;
+
+    if (enabled == -1)
+    {
+        value = getenv( "WINE_PROCESS_EXIT_STATUS_TRACE" );
+        enabled = value && value[0] == '1' && !value[1];
+        if (enabled)
+            fprintf( stderr, "wine-process-exit-status:v1 event=config enabled=1 server_unix_pid=%ld\n",
+                     (long)getpid() );
+    }
+    return enabled;
+}
+
+static void trace_process_exit_status( const char *event, const char *reason,
+                                       const struct process *process, int exit_code )
+{
+    if (!process_exit_status_trace_enabled()) return;
+    fprintf( stderr,
+             "wine-process-exit-status:v1 event=%s reason=%s win_pid=%04x unix_pid=%d "
+             "parent_win_pid=%04x exit_code=0x%08x\n",
+             event, reason, (unsigned int)process->id, process->unix_pid,
+             (unsigned int)process->parent_id, (unsigned int)exit_code );
+}
+
 struct type_descr process_type =
 {
     { process_name, sizeof(process_name) },   /* name */
@@ -654,13 +682,19 @@ static void start_sigkill_timer( struct process *process )
 
 /* create a new process */
 /* if the function fails the fd is closed */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 struct process *create_process( int fd, struct process *parent, unsigned int flags,
                                 const struct startup_info_data *info,
                                 const struct security_descriptor *sd, const obj_handle_t *handles,
                                 unsigned int handle_count, struct token *token )
 {
+    static const struct security_descriptor empty_sd;
     struct process *process;
     struct job *job;
+    const struct acl *dacl;
+    struct ace *ace;
+    unsigned int i;
+    int present;
 
     if (!(process = alloc_object( &process_ops )))
     {
@@ -686,6 +720,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->is_system       = 0;
     process->debug_children  = 1;
     process->is_terminating  = 0;
+    process->working_set_watch = 0;
     process->imagelen        = 0;
     process->image           = NULL;
     process->job             = NULL;
@@ -720,6 +755,25 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     {
         close( fd );
         goto error;
+    }
+    /* Only derive new defaults for the ordinary creator relationship. */
+    if (!sd && current && parent == current->process &&
+        !set_sd_defaults_from_token( &process->obj, &empty_sd,
+                                     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                     DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+                                     token ? token : current->process->token ))
+    {
+        close( fd );
+        goto error;
+    }
+    /* Map the owned copy's ACL without changing previously written bytes. */
+    if (process->obj.sd)
+    {
+        dacl = sd_get_dacl( process->obj.sd, &present );
+        if (present && dacl)
+            for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+                if (ace->type == ACCESS_ALLOWED_ACE_TYPE || ace->type == ACCESS_DENIED_ACE_TYPE)
+                    ace->mask = map_access( ace->mask, &process_type.mapping );
     }
     if (!(process->id = process->group_id = alloc_ptid( process )))
     {
@@ -1060,6 +1114,7 @@ void remove_process_thread( struct process *process, struct thread *thread )
     {
         /* we have removed the last running thread, exit the process */
         process->exit_code = thread->exit_code;
+        trace_process_exit_status( "exit", "last_thread", process, process->exit_code );
         generate_debug_event( thread, DbgExitProcessStateChange, process );
         list_remove( &process->entry );
         process_killed( process );
@@ -1483,6 +1538,7 @@ DECL_HANDLER(get_startup_info)
 }
 
 /* signal the end of the process initialization */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 DECL_HANDLER(init_process_done)
 {
     struct process *process = current->process;
@@ -1501,6 +1557,7 @@ DECL_HANDLER(init_process_done)
     init_process_tracing( process );
     generate_startup_debug_events( process );
     set_process_startup_state( process, STARTUP_DONE );
+    trace_process_exit_status( "init", "init_done", process, STILL_ACTIVE );
 
     if (process->image_info.subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI)
         process->idle_event = create_event( NULL, NULL, 0, 1, 0, NULL );
@@ -1538,6 +1595,7 @@ DECL_HANDLER(terminate_process)
 }
 
 /* fetch information about a process */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 DECL_HANDLER(get_process_info)
 {
     struct process *process;
@@ -1565,12 +1623,24 @@ DECL_HANDLER(get_process_info)
     }
 }
 
+/* retrieve working-set-watch initialization state */
+DECL_HANDLER(get_process_working_set_watch)
+{
+    struct process *process;
+
+    if ((process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION )))
+    {
+        reply->working_set_watch = process->working_set_watch;
+        release_object( process );
+    }
+}
+
 /* retrieve debug information about a process */
 DECL_HANDLER(get_process_debug_info)
 {
     struct process *process;
 
-    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
+    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_INFORMATION ))) return;
 
     reply->debug_children = process->debug_children;
     if (!process->debug_obj) set_error( STATUS_PORT_NOT_SET );
@@ -1756,9 +1826,20 @@ static void set_process_affinity( struct process *process, affinity_t affinity )
 DECL_HANDLER(set_process_info)
 {
     struct process *process;
+    unsigned int access = 0;
 
-    if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
+    if (req->mask & SET_PROCESS_INFO_WORKING_SET_WATCH) access |= PROCESS_QUERY_INFORMATION;
+    if (req->mask & ~SET_PROCESS_INFO_WORKING_SET_WATCH) access |= PROCESS_SET_INFORMATION;
+
+    if ((process = get_process_from_handle( req->handle, access )))
     {
+        if ((req->mask & SET_PROCESS_INFO_WORKING_SET_WATCH) && process->working_set_watch)
+        {
+            set_error( STATUS_PORT_ALREADY_SET );
+            release_object( process );
+            return;
+        }
+        if (req->mask & SET_PROCESS_INFO_WORKING_SET_WATCH) process->working_set_watch = 1;
         if (req->mask & SET_PROCESS_INFO_PRIORITY) set_process_priority( process, req->priority );
         if (req->mask & SET_PROCESS_INFO_BASE_PRIORITY) set_process_base_priority( process, req->base_priority );
         if (req->mask & SET_PROCESS_INFO_DISABLE_BOOST) set_process_disable_boost( process, req->disable_boost );

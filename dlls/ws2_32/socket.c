@@ -3860,6 +3860,34 @@ static unsigned int afd_poll_flag_from_win32( unsigned int flags )
 
 
 /***********************************************************************
+ *              WSAResetEvent   (ws2_32.@)
+ */
+/* This function has been derived by reversing ws2_32.dll using Ghidra. */
+BOOL WINAPI WSAResetEvent( WSAEVENT event )
+{
+    return ResetEvent( event );
+}
+
+/***********************************************************************
+ *              WSASetEvent   (ws2_32.@)
+ */
+/* This function has been derived by reversing ws2_32.dll using Ghidra. */
+BOOL WINAPI WSASetEvent( WSAEVENT event )
+{
+    return SetEvent( event );
+}
+
+/***********************************************************************
+ *              WSAWaitForMultipleEvents   (ws2_32.@)
+ */
+/* This function has been derived by reversing ws2_32.dll using Ghidra. */
+DWORD WINAPI WSAWaitForMultipleEvents( DWORD count, const WSAEVENT *events,
+                                       BOOL wait_all, DWORD timeout, BOOL alertable )
+{
+    return WaitForMultipleObjectsEx( count, events, wait_all, timeout, alertable );
+}
+
+/***********************************************************************
  *      WSAEventSelect   (ws2_32.@)
  */
 int WINAPI WSAEventSelect( SOCKET s, WSAEVENT event, LONG mask )

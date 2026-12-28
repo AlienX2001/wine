@@ -42,6 +42,7 @@ DECLARE_CRITICAL_SECTION(sync_cs);
 /***********************************************************************
  *           KeWaitForMultipleObjects   (NTOSKRNL.EXE.@)
  */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
     WAIT_TYPE wait_type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
     BOOLEAN alertable, LARGE_INTEGER *timeout, KWAIT_BLOCK *wait_blocks)
@@ -53,6 +54,9 @@ NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
 
     TRACE("count %lu, objs %p, wait_type %u, reason %u, mode %d, alertable %u, timeout %p, wait_blocks %p.\n",
         count, objs, wait_type, reason, mode, alertable, timeout, wait_blocks);
+    for (i = 0; i < count; i++)
+        TRACE(" wait obj %p type %u state %ld blink %p flink %p\n", objs[i], objs[i]->Type,
+              objs[i]->SignalState, objs[i]->WaitListHead.Blink, objs[i]->WaitListHead.Flink);
 
     /* We co-opt DISPATCHER_HEADER.WaitListHead:
      * Blink stores a handle to the synchronization object,
@@ -408,6 +412,7 @@ void WINAPI KeInitializeMutex( PRKMUTEX mutex, ULONG level )
 /***********************************************************************
  *           KeReleaseMutex   (NTOSKRNL.EXE.@)
  */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 LONG WINAPI KeReleaseMutex( PRKMUTEX mutex, BOOLEAN wait )
 {
     LONG ret;
@@ -416,10 +421,14 @@ LONG WINAPI KeReleaseMutex( PRKMUTEX mutex, BOOLEAN wait )
 
     EnterCriticalSection( &sync_cs );
     ret = mutex->Header.SignalState++;
-    if (!ret && !mutex->Header.WaitListHead.Flink)
+    if (mutex->Header.WaitListHead.Blink && mutex->Header.WaitListHead.Blink != INVALID_HANDLE_VALUE)
     {
-        CloseHandle( mutex->Header.WaitListHead.Blink );
-        mutex->Header.WaitListHead.Blink = NULL;
+        ReleaseMutex( mutex->Header.WaitListHead.Blink );
+        if (!ret && !mutex->Header.WaitListHead.Flink)
+        {
+            CloseHandle( mutex->Header.WaitListHead.Blink );
+            mutex->Header.WaitListHead.Blink = NULL;
+        }
     }
     LeaveCriticalSection( &sync_cs );
 
@@ -689,6 +698,9 @@ void WINAPI KeReleaseSpinLock( KSPIN_LOCK *lock, KIRQL irql )
 {
     TRACE("lock %p, irql %u.\n", lock, irql);
     KeReleaseSpinLockFromDpcLevel( lock );
+#ifdef __x86_64__
+    KeLowerIrql( irql );
+#endif
 }
 
 /***********************************************************************
@@ -696,9 +708,18 @@ void WINAPI KeReleaseSpinLock( KSPIN_LOCK *lock, KIRQL irql )
  */
 KIRQL WINAPI KeAcquireSpinLockRaiseToDpc( KSPIN_LOCK *lock )
 {
+#ifdef __x86_64__
+    KIRQL previous;
+
+    KfRaiseIrql( 2, &previous );
+#endif
     TRACE("lock %p.\n", lock);
     KeAcquireSpinLockAtDpcLevel( lock );
+#ifdef __x86_64__
+    return previous;
+#else
     return 0;
+#endif
 }
 
 /***********************************************************************
@@ -706,6 +727,9 @@ KIRQL WINAPI KeAcquireSpinLockRaiseToDpc( KSPIN_LOCK *lock )
  */
 void WINAPI KeAcquireInStackQueuedSpinLock( KSPIN_LOCK *lock, KLOCK_QUEUE_HANDLE *queue )
 {
+#ifdef __x86_64__
+    KfRaiseIrql( 2, &queue->OldIrql );
+#endif
     TRACE("lock %p, queue %p.\n", lock, queue);
     KeAcquireInStackQueuedSpinLockAtDpcLevel( lock, queue );
 }
@@ -717,6 +741,9 @@ void WINAPI KeReleaseInStackQueuedSpinLock( KLOCK_QUEUE_HANDLE *queue )
 {
     TRACE("queue %p.\n", queue);
     KeReleaseInStackQueuedSpinLockFromDpcLevel( queue );
+#ifdef __x86_64__
+    KeLowerIrql( queue->OldIrql );
+#endif
 }
 #endif
 
@@ -915,6 +942,18 @@ void WINAPI ExReleaseFastMutex( FAST_MUTEX *mutex )
 {
     ExReleaseFastMutexUnsafe( mutex );
     /* FIXME: restore IRQL */
+}
+
+/***********************************************************************
+ *           ExTryToAcquireFastMutex    (NTOSKRNL.@)
+ */
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
+BOOLEAN WINAPI ExTryToAcquireFastMutex( FAST_MUTEX *mutex )
+{
+    TRACE("mutex %p.\n", mutex);
+
+    /* FIXME: raise IRQL on successful acquisition, like ExAcquireFastMutex. */
+    return InterlockedCompareExchange( &mutex->Count, 0, 1 ) == 1;
 }
 
 #endif /* __i386__ */

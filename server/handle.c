@@ -629,9 +629,10 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
 }
 
 /* open a new handle to an existing object */
-obj_handle_t open_object( struct process *process, obj_handle_t parent, unsigned int access,
-                          const struct object_ops *ops, const struct unicode_str *name,
-                          unsigned int attributes )
+static obj_handle_t open_object_internal( struct process *process, obj_handle_t parent,
+                                          unsigned int access, const struct object_ops *ops,
+                                          const struct unicode_str *name, unsigned int attributes,
+                                          int check_access )
 {
     obj_handle_t handle = 0;
     struct object *obj, *root = NULL;
@@ -653,11 +654,26 @@ obj_handle_t open_object( struct process *process, obj_handle_t parent, unsigned
 
     if ((obj = open_named_object( root, ops, name, attributes )))
     {
-        handle = alloc_handle( process, obj, access, attributes );
+        if (check_access) handle = alloc_handle( process, obj, access, attributes );
+        else handle = alloc_handle_no_access_check( process, obj, access, attributes );
         release_object( obj );
     }
     if (root) release_object( root );
     return handle;
+}
+
+obj_handle_t open_object( struct process *process, obj_handle_t parent, unsigned int access,
+                          const struct object_ops *ops, const struct unicode_str *name,
+                          unsigned int attributes )
+{
+    return open_object_internal( process, parent, access, ops, name, attributes, 1 );
+}
+
+obj_handle_t open_object_no_access_check( struct process *process, obj_handle_t parent,
+                                          unsigned int access, const struct object_ops *ops,
+                                          const struct unicode_str *name, unsigned int attributes )
+{
+    return open_object_internal( process, parent, access, ops, name, attributes, 0 );
 }
 
 /* return the size of the handle table of a given process */

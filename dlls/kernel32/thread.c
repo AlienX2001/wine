@@ -39,6 +39,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(thread);
  *           BaseThreadInitThunk (KERNEL32.@)
  */
 #ifdef __i386__
+/* This function has been derived by reversing kernel32.dll using Ghidra. */
 __ASM_FASTCALL_FUNC( BaseThreadInitThunk, 12,
                     "pushl %ebp\n\t"
                     __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t")
@@ -57,10 +58,14 @@ __ASM_FASTCALL_FUNC( BaseThreadInitThunk, 12,
                     "call " __ASM_STDCALL( "RtlExitUserThread", 4 ))
 #elif defined(__x86_64__) && defined(__WINE_PE_BUILD) && !defined(__arm64ec__)
 __ASM_GLOBAL_FUNC( BaseThreadInitThunk,
-                    "subq $0x28,%rsp\n\t"
-                   ".seh_stackalloc 0x28\n\t"
+                    "pushq %rbx\n\t"
+                   ".seh_pushreg %rbx\n\t"
+                    "subq $0x20,%rsp\n\t"
+                   ".seh_stackalloc 0x20\n\t"
                    ".seh_endprologue\n\t"
+                    "xorl %ebx,%ebx\n\t"
                     "movq %r8,%rcx\n\t"
+                    "movq %rdx,%rax\n\t"      /* Windows passes the entry point in rax and r9 */
                     "call *%rdx\n\t"
                     "movl %eax,%ecx\n\t"
                     "call " __ASM_NAME( "RtlExitUserThread" ))

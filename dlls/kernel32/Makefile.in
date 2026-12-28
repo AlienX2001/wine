@@ -24,6 +24,7 @@ SOURCES = \
 	process.c \
 	profile.c \
 	resource.c \
+	safer.c \
 	sync.c \
 	tape.c \
 	thread.c \

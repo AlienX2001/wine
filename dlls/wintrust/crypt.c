@@ -40,6 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(wintrust);
 #define CATADMIN_MAGIC 0x43415441 /* 'CATA' */
 #define CRYPTCAT_MAGIC 0x43415443 /* 'CATC' */
 #define CATINFO_MAGIC  0x43415449 /* 'CATI' */
+#define CAT_MEMBERINFO2_OBJID "1.3.6.1.4.1.311.12.2.3"
 
 struct cryptcat
 {
@@ -132,7 +133,7 @@ BOOL WINAPI CryptCATAdminAcquireContext2(HCATADMIN *catAdmin, const GUID *sys, c
          '%','0','2','x','%','0','2','x','%','0','2','x','%','0','2','x',
          '%','0','2','x','}',0};
     static const GUID defsys =
-        {0x127d0a1d,0x4ef2,0x11d1,{0x86,0x08,0x00,0xc0,0x4f,0xc2,0x95,0xee}};
+        {0xf750e6c3,0x38ee,0x11d1,{0x85,0xe5,0x00,0xc0,0x4f,0xc2,0x95,0xee}};
 
     WCHAR catroot_dir[MAX_PATH];
     struct catadmin *ca;
@@ -486,7 +487,7 @@ HCATINFO WINAPI CryptCATAdminEnumCatalogFromHash(HCATADMIN hCatAdmin, BYTE* pbHa
     }
     if (phPrevCatInfo) prev = *phPrevCatInfo;
 
-    ret = CryptAcquireContextW(&prov, NULL, MS_DEF_PROV_W, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT);
+    ret = CryptAcquireContextW(&prov, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
     if (!ret) return NULL;
 
     if (!prev)
@@ -838,6 +839,7 @@ CRYPTCATATTRIBUTE * WINAPI CryptCATEnumerateCatAttr(HANDLE hCatalog, CRYPTCATATT
 /***********************************************************************
  *      CryptCATEnumerateMember  (WINTRUST.@)
  */
+/* This function has been derived by reversing wintrust.dll using Ghidra. */
 CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER *prev)
 {
     struct cryptcat *cc = hCatalog;
@@ -926,6 +928,11 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER 
             free(mi);
             if (!ret) goto error;
         }
+        else if (!strcmp(attr->pszObjId, CAT_MEMBERINFO2_OBJID))
+        {
+            member->sEncodedMemberInfo.cbData = attr->rgValue->cbData;
+            member->sEncodedMemberInfo.pbData = attr->rgValue->pbData;
+        }
         else if (!strcmp(attr->pszObjId, SPC_INDIRECT_DATA_OBJID))
         {
             /* SPC_INDIRECT_DATA_CONTENT is equal to SIP_INDIRECT_DATA */
@@ -947,11 +954,21 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER 
             FIXME("unhandled object id \"%s\"\n", attr->pszObjId);
     }
 
-    if (!member->sEncodedMemberInfo.cbData || !member->sEncodedIndirectData.cbData)
+    if (!member->sEncodedMemberInfo.cbData)
     {
         ERR("Corrupted catalog entry?\n");
         SetLastError(CRYPT_E_ATTRIBUTES_MISSING);
         goto error;
+    }
+    if (!member->pIndirectData)
+    {
+        /* Member-info entries lack SPC_INDIRECT_DATA; build it from the CTL subject. */
+        if (!(member->pIndirectData = calloc(1, sizeof(*member->pIndirectData))))
+        {
+            SetLastError(ERROR_OUTOFMEMORY);
+            goto error;
+        }
+        member->pIndirectData->Digest = entry->SubjectIdentifier;
     }
     size = (2 * member->pIndirectData->Digest.cbData + 1) * sizeof(WCHAR);
     member->pwszReferenceTag = realloc(member->pwszReferenceTag, size);

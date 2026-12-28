@@ -34,6 +34,10 @@ extern NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles, BOOLEAN 
                                     BOOLEAN alertable, const LARGE_INTEGER *timeout );
 extern NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait,
     BOOLEAN alertable, const LARGE_INTEGER *timeout );
+extern NTSTATUS WINAPI fsync_waitqueue_wait( void *args );
+#ifdef _WIN64
+extern NTSTATUS WINAPI wow64_fsync_waitqueue_wait( void *args );
+#endif
 
 /* We have to synchronize on the fd cache mutex so that fsync_close(), close_handle() sequence 
  * called from NtClose() doesn't race with get_fsync_idx(), add_to_list() sequence called

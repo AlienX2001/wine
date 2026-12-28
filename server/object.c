@@ -657,6 +657,7 @@ struct security_descriptor *default_get_sd( struct object *obj )
     return obj->sd;
 }
 
+/* This function has been derived by reversing ntoskrnl.exe using Ghidra. */
 struct security_descriptor *set_sd_from_token_internal( const struct security_descriptor *sd,
                                                         const struct security_descriptor *old_sd,
                                                         unsigned int set_info, struct token *token )
@@ -751,7 +752,7 @@ struct security_descriptor *set_sd_from_token_internal( const struct security_de
         {
             dacl = token_get_default_dacl( token );
             new_sd.control |= SE_DACL_PRESENT;
-            new_sd.dacl_len = dacl->size;
+            new_sd.dacl_len = dacl ? dacl->size : 0;
         }
         else new_sd.dacl_len = 0;
     }

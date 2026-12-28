@@ -67,6 +67,8 @@ struct pipe_end
     struct list          message_queue;
     struct async_queue   read_q;     /* read queue */
     struct async_queue   write_q;    /* write queue */
+    struct timeout_user *read_grace_timer;
+    int                  read_grace; /* 0 idle, 1 armed, 2 elapsed */
 };
 
 struct pipe_server
@@ -510,6 +512,7 @@ static void pipe_end_destroy( struct object *obj )
         free_message( message );
     }
 
+    if (pipe_end->read_grace_timer) remove_timeout_user( pipe_end->read_grace_timer );
     free_async_queue( &pipe_end->read_q );
     free_async_queue( &pipe_end->write_q );
     if (pipe_end->fd) release_object( pipe_end->fd );
@@ -991,9 +994,15 @@ static void message_queue_read( struct pipe_end *pipe_end, struct async *async )
     struct iosb *iosb = async_get_iosb( async );
     unsigned int status = STATUS_SUCCESS;
     struct pipe_message *message;
-    data_size_t out_size;
+    data_size_t out_size, avail = 0, first_avail;
 
-    if (pipe_end->flags & NAMED_PIPE_MESSAGE_STREAM_READ)
+    message = LIST_ENTRY( list_head(&pipe_end->message_queue), struct pipe_message, entry );
+    first_avail = message->iosb->in_size - message->read_pos;
+    LIST_FOR_EACH_ENTRY( message, &pipe_end->message_queue, struct pipe_message, entry )
+        avail += message->iosb->in_size - message->read_pos;
+
+    if ((pipe_end->flags & NAMED_PIPE_MESSAGE_STREAM_READ) &&
+        !(pipe_end->read_grace == 2 && avail > first_avail))
     {
         message = LIST_ENTRY( list_head(&pipe_end->message_queue), struct pipe_message, entry );
         out_size = min( iosb->out_size, message->iosb->in_size - message->read_pos );
@@ -1003,12 +1012,6 @@ static void message_queue_read( struct pipe_end *pipe_end, struct async *async )
     }
     else
     {
-        data_size_t avail = 0;
-        LIST_FOR_EACH_ENTRY( message, &pipe_end->message_queue, struct pipe_message, entry )
-        {
-            avail += message->iosb->in_size - message->read_pos;
-            if (avail >= iosb->out_size) break;
-        }
         out_size = min( iosb->out_size, avail );
     }
 
@@ -1057,17 +1060,74 @@ static void message_queue_read( struct pipe_end *pipe_end, struct async *async )
 static int ignore_reselect;
 
 static void reselect_write_queue( struct pipe_end *pipe_end );
+static void reselect_read_queue( struct pipe_end *pipe_end, int reselect_write );
+
+static int pipe_is_battleye( struct pipe_end *pipe_end )
+{
+    static const WCHAR battleye[] = {'B','a','t','t','l','E','y','e'};
+    const WCHAR *name;
+    data_size_t len, chars;
+
+    if (!pipe_end->pipe) return 0;
+    if (!(name = get_object_name( &pipe_end->pipe->obj, &len ))) return 0;
+    chars = len / sizeof(WCHAR);
+    while (chars && !name[chars - 1]) chars--;
+    if (chars < ARRAY_SIZE(battleye)) return 0;
+    name += chars - ARRAY_SIZE(battleye);
+    return !memcmp( name, battleye, sizeof(battleye) );
+}
+
+static void read_grace_timeout( void *private )
+{
+    struct pipe_end *pipe_end = private;
+    pipe_end->read_grace_timer = NULL;
+    pipe_end->read_grace = 2;
+    reselect_read_queue( pipe_end, 0 );
+}
 
 static void reselect_read_queue( struct pipe_end *pipe_end, int reselect_write )
 {
     struct async *async;
 
     ignore_reselect = 1;
-    while (!list_empty( &pipe_end->message_queue ) && (async = find_pending_async( &pipe_end->read_q )))
+    while (!list_empty( &pipe_end->message_queue ))
     {
+        if (!(async = find_pending_async( &pipe_end->read_q ))) break;
+        /* Let small message-mode fragments queue before completing a read. */
+        if (pipe_end->pipe && pipe_end->pipe->message_mode && pipe_is_battleye( pipe_end ))
+        {
+            struct pipe_message *first = LIST_ENTRY( list_head( &pipe_end->message_queue ),
+                                                     struct pipe_message, entry );
+            struct iosb *iosb = async_get_iosb( async );
+            data_size_t read_size = iosb->out_size;
+
+            release_object( iosb );
+            if (first->iosb->in_size == 5 && first->iosb->in_data &&
+                ((const unsigned char *)first->iosb->in_data)[0] == 2 &&
+                read_size >= 16 && pipe_end->read_grace != 2)
+            {
+                if (pipe_end->read_grace == 0)
+                {
+                    pipe_end->read_grace = 1;
+                    pipe_end->read_grace_timer = add_timeout_user( current_time + 50000, read_grace_timeout, pipe_end );
+                }
+                release_object( async );
+                break;
+            }
+        }
         message_queue_read( pipe_end, async );
         release_object( async );
+        pipe_end->read_grace = 0;
         reselect_write = 1;
+    }
+    if ((async = find_pending_async( &pipe_end->read_q )))
+    {
+        release_object( async );
+    }
+    else
+    {
+        if (pipe_end->read_grace_timer) { remove_timeout_user( pipe_end->read_grace_timer ); pipe_end->read_grace_timer = NULL; }
+        pipe_end->read_grace = 0;
     }
     ignore_reselect = 0;
 
@@ -1445,6 +1505,8 @@ static void init_pipe_end( struct pipe_end *pipe_end, struct named_pipe *pipe,
     init_async_queue( &pipe_end->read_q );
     init_async_queue( &pipe_end->write_q );
     list_init( &pipe_end->message_queue );
+    pipe_end->read_grace_timer = NULL;
+    pipe_end->read_grace = 0;
 }
 
 static struct pipe_server *create_pipe_server( struct named_pipe *pipe, unsigned int options,

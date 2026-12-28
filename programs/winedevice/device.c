@@ -114,7 +114,7 @@ static DWORD WINAPI service_handler( DWORD ctrl, DWORD event_type, LPVOID event_
     default:
         FIXME( "got service ctrl %lx for %s\n", ctrl, wine_dbgstr_w(service_group) );
         set_service_status( service_handle, SERVICE_RUNNING,
-                            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
+                            SERVICE_ACCEPT_STOP );
         return NO_ERROR;
     }
 }
@@ -137,7 +137,7 @@ static void WINAPI ServiceMain( DWORD argc, LPWSTR *argv )
 
     TRACE( "starting service group %s\n", wine_dbgstr_w(service_group) );
     set_service_status( service_handle, SERVICE_RUNNING,
-                        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
+                        SERVICE_ACCEPT_STOP );
 
     wine_ntoskrnl_main_loop( stop_event );
 

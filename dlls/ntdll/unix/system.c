@@ -3650,6 +3650,119 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
 /******************************************************************************
  *              NtQuerySystemInformation  (NTDLL.@)
  */
+struct kernel_module_desc
+{
+    void *base;
+    ULONG size;
+    WCHAR *name;
+    ULONG name_len;
+};
+
+static void add_kernel_module( struct kernel_module_desc **mods, ULONG *count, ULONG *capacity,
+                               void *base, ULONG module_size, const WCHAR *name, ULONG name_len )
+{
+    ULONG i;
+
+    if (!base || !module_size || !name || !name_len) return;
+    for (i = 0; i < *count; i++)
+    {
+        if ((*mods)[i].name_len != name_len) continue;
+        if (!wcsnicmp( (*mods)[i].name, name, name_len )) return;
+    }
+    if (*count == *capacity)
+    {
+        ULONG new_capacity = *capacity ? *capacity * 2 : 16;
+        struct kernel_module_desc *new_mods = realloc( *mods, new_capacity * sizeof(**mods) );
+        if (!new_mods) return;
+        *mods = new_mods;
+        *capacity = new_capacity;
+    }
+    if (!((*mods)[*count].name = malloc( name_len * sizeof(WCHAR) ))) return;
+    memcpy( (*mods)[*count].name, name, name_len * sizeof(WCHAR) );
+    (*mods)[*count].base = base;
+    (*mods)[*count].size = module_size;
+    (*mods)[*count].name_len = name_len;
+    (*count)++;
+}
+
+static void add_registry_kernel_modules( struct kernel_module_desc **mods, ULONG *count, ULONG *capacity )
+{
+    static const WCHAR keyW[] = {'\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e','\\','S','y','s','t','e','m','\\','C','u','r','r','e','n','t','C','o','n','t','r','o','l','S','e','t','\\','C','o','n','t','r','o','l','\\','W','i','n','e','\\','K','e','r','n','e','l','M','o','d','u','l','e','s',0};
+    static const WCHAR valueW[] = {'M','o','d','u','l','e','s',0};
+    UNICODE_STRING key_name, value_name;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE root, sub;
+    char key_buf[256];
+    KEY_BASIC_INFORMATION *basic = (KEY_BASIC_INFORMATION *)key_buf;
+    ULONG idx = 0, result_len;
+
+    init_unicode_string( &key_name, keyW );
+    InitializeObjectAttributes( &attr, &key_name, 0, 0, NULL );
+    if (NtOpenKey( &root, KEY_READ, &attr )) return;
+
+    while (!NtEnumerateKey( root, idx++, KeyBasicInformation, key_buf, sizeof(key_buf), &result_len ))
+    {
+        UNICODE_STRING sub_name;
+        ULONG cap = 4096, size = 0;
+        BYTE *buf = NULL;
+
+        sub_name.Buffer = basic->Name;
+        sub_name.Length = basic->NameLength;
+        sub_name.MaximumLength = basic->NameLength;
+        InitializeObjectAttributes( &attr, &sub_name, 0, root, NULL );
+        if (NtOpenKey( &sub, KEY_READ, &attr )) continue;
+
+        value_name.Buffer = (WCHAR *)valueW;
+        value_name.Length = sizeof(valueW) - sizeof(WCHAR);
+        value_name.MaximumLength = sizeof(valueW);
+        for (;;)
+        {
+            BYTE *new_buf = realloc( buf, cap );
+            NTSTATUS status;
+
+            if (!new_buf) { free( buf ); buf = NULL; break; }
+            buf = new_buf;
+            size = 0;
+            status = NtQueryValueKey( sub, &value_name, KeyValuePartialInformation, buf, cap, &size );
+            if (!status) break;
+            if ((status == STATUS_BUFFER_TOO_SMALL || status == STATUS_BUFFER_OVERFLOW ||
+                 status == STATUS_INFO_LENGTH_MISMATCH) && cap < 262144)
+            {
+                cap = (size > cap) ? size : cap * 2;
+                continue;
+            }
+            free( buf );
+            buf = NULL;
+            break;
+        }
+        if (buf)
+        {
+            KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+            if (info->Type == REG_BINARY && info->DataLength >= 8)
+            {
+                BYTE *p = info->Data, *end = p + info->DataLength;
+                ULONG n = *(ULONG *)p;
+                p += 8;
+                while (n-- && p + 16 <= end)
+                {
+                    void *base = (void *)(ULONG_PTR)*(ULONG64 *)p;
+                    ULONG module_size = *(ULONG *)(p + 8);
+                    ULONG name_len = *(ULONG *)(p + 12);
+                    p += 16;
+                    if (p + name_len > end) break;
+                    add_kernel_module( mods, count, capacity, base, module_size,
+                                       (const WCHAR *)p, name_len / sizeof(WCHAR) );
+                    p += name_len;
+                }
+            }
+            free( buf );
+        }
+        NtClose( sub );
+    }
+    NtClose( root );
+}
+
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
                                           void *info, ULONG size, ULONG *ret_size )
 {
@@ -3866,35 +3979,93 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
 
     case SystemModuleInformation:  /* 11 */
     {
-        /* FIXME: return some fake info for now */
-        static const char *fake_modules[] =
-        {
-            "\\SystemRoot\\system32\\ntoskrnl.exe",
-            "\\SystemRoot\\system32\\hal.dll",
-            "\\SystemRoot\\system32\\drivers\\mountmgr.sys"
-        };
-
-        ULONG i;
+        static const WCHAR ext_sysW[] = {'.','s','y','s',0};
+        static const WCHAR ntoskrnlW[] = {'n','t','o','s','k','r','n','l','.','e','x','e',0};
+        static const WCHAR halW[] = {'h','a','l','.','d','l','l',0};
+        static const WCHAR nt_prefixW[] = {'\\','?','?','\\',0};
+        static const WCHAR windowsW[] = {'\\','w','i','n','d','o','w','s',0};
+        struct kernel_module_desc *mods = NULL;
+        ULONG count = 0, capacity = 0, i;
+        PEB_LDR_DATA *ldr = peb ? peb->LdrData : NULL;
+        LIST_ENTRY *head, *link;
         RTL_PROCESS_MODULES *smi = info;
 
-        len = offsetof( RTL_PROCESS_MODULES, Modules[ARRAY_SIZE(fake_modules)] );
+        if (ldr)
+        {
+            head = &ldr->InLoadOrderModuleList;
+            for (link = head->Flink; link != head; link = link->Flink)
+            {
+                LDR_DATA_TABLE_ENTRY *entry = CONTAINING_RECORD( link, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+                BOOL kernel_image = FALSE;
+
+                if (!entry->DllBase || !entry->SizeOfImage) continue;
+                if (*(WORD *)entry->DllBase == IMAGE_DOS_SIGNATURE)
+                {
+                    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)entry->DllBase + ((IMAGE_DOS_HEADER *)entry->DllBase)->e_lfanew);
+                    if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+                        kernel_image = TRUE;
+                }
+                if (!kernel_image && entry->BaseDllName.Buffer)
+                {
+                    ULONG n = entry->BaseDllName.Length / sizeof(WCHAR);
+                    const WCHAR *name = entry->BaseDllName.Buffer;
+                    if ((n >= 4 && !wcsnicmp( name + n - 4, ext_sysW, 4 )) ||
+                        (n == 12 && !wcsnicmp( name, ntoskrnlW, 12 )) ||
+                        (n == 7 && !wcsnicmp( name, halW, 7 )))
+                        kernel_image = TRUE;
+                }
+                if (!kernel_image) continue;
+                add_kernel_module( &mods, &count, &capacity, entry->DllBase, entry->SizeOfImage,
+                                   entry->FullDllName.Buffer, entry->FullDllName.Length / sizeof(WCHAR) );
+            }
+        }
+        add_registry_kernel_modules( &mods, &count, &capacity );
+
+        len = offsetof( RTL_PROCESS_MODULES, Modules[count] );
         if (len <= size)
         {
-            memset( smi, 0, len );
-            for (i = 0; i < ARRAY_SIZE(fake_modules); i++)
+            if (count && !info) ret = STATUS_ACCESS_VIOLATION;
+            else
             {
-                RTL_PROCESS_MODULE_INFORMATION *sm = &smi->Modules[i];
-                sm->ImageBaseAddress = (char *)0x10000000 + 0x200000 * i;
-                sm->ImageSize = 0x200000;
-                sm->LoadOrderIndex = i;
-                sm->LoadCount = 1;
-                strcpy( (char *)sm->Name, fake_modules[i] );
-                sm->NameOffset = strrchr( fake_modules[i], '\\' ) - fake_modules[i] + 1;
+                memset( smi, 0, len );
+                for (i = 0; i < count; i++)
+                {
+                    RTL_PROCESS_MODULE_INFORMATION *sm = &smi->Modules[i];
+                    const WCHAR *src = mods[i].name;
+                    ULONG n = mods[i].name_len, j, out = 0;
+                    char path[MAXIMUM_FILENAME_LENGTH];
+
+                    sm->ImageBaseAddress = mods[i].base;
+                    sm->ImageSize = mods[i].size;
+                    sm->LoadOrderIndex = i;
+                    sm->InitOrderIndex = i;
+                    sm->LoadCount = 1;
+
+                    if (n >= 4 && !wcsnicmp( src, nt_prefixW, 4 )) { src += 4; n -= 4; }
+                    if (n >= 10 && src[1] == ':' && !wcsnicmp( src + 2, windowsW, 8 ))
+                    {
+                        static const char root[] = "\\SystemRoot";
+                        if (out + sizeof(root) - 1 < sizeof(path))
+                        {
+                            memcpy( path + out, root, sizeof(root) - 1 );
+                            out += sizeof(root) - 1;
+                        }
+                        src += 10;
+                        n -= 10;
+                    }
+                    for (j = 0; j < n && out + 1 < sizeof(path); j++)
+                        path[out++] = src[j] < 0x80 ? (char)src[j] : '?';
+                    path[out] = 0;
+                    strcpy( (char *)sm->Name, path );
+                    sm->NameOffset = strrchr( path, '\\' ) ? strrchr( path, '\\' ) - path + 1 : 0;
+                }
+                smi->ModulesCount = count;
             }
-            smi->ModulesCount = i;
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
 
+        for (i = 0; i < count; i++) free( mods[i].name );
+        free( mods );
         break;
     }
 
@@ -4325,7 +4496,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         len = sizeof(SYSTEM_CODEINTEGRITY_INFORMATION);
 
         if (size >= len)
-            integrity_info->CodeIntegrityOptions = CODEINTEGRITY_OPTION_ENABLED;
+            integrity_info->CodeIntegrityOptions = CODEINTEGRITY_OPTION_ENABLED | 0xf400;
         else
             ret = STATUS_INFO_LENGTH_MISMATCH;
         break;

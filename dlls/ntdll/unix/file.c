@@ -5984,6 +5984,7 @@ static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     {
         req->async = server_async( handle, &async->io, event, apc, apc_context, iosb_client_ptr(io) );
         req->pos   = offset ? offset->QuadPart : 0;
+        wine_server_add_data( req, buffer, size );
         wine_server_set_reply( req, buffer, size );
         status = virtual_locked_server_call( req );
         wait_handle = wine_server_ptr_handle( reply->wait );
@@ -6552,8 +6553,31 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
 
     if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
 
+    if (type == FD_TYPE_DEVICE && length <= 4096)
+        WARN("V282RW R pre handle=%p len=%lu\n", handle, (unsigned long)length);
+
     if (status == STATUS_BAD_DEVICE_TYPE)
-        return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+    {
+        unsigned char *b = buffer;
+        NTSTATUS st;
+        if (length <= 4096) WARN("V282RW R pre handle=%p len=%lu\n", handle, (unsigned long)length);
+        st = server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+        if (length <= 4096)
+            WARN("V282RW R post handle=%p status=%08x bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                 handle, (unsigned)st, b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0, b ? b[3] : 0,
+                 b ? b[4] : 0, b ? b[5] : 0, b ? b[6] : 0, b ? b[7] : 0);
+        if (length == 1020 && b)
+        {
+            char line[3 * 32 + 1]; unsigned int i, j;
+            for (i = 0; i + 32 <= length; i += 32)
+            {
+                for (j = 0; j < 32; j++) sprintf( line + 3 * j, "%02x ", b[i + j] );
+                line[3 * 32 - 1] = 0;
+                WARN("V282RW R dump1020 %03u: %s\n", i, line);
+            }
+        }
+        return st;
+    }
 
     async_read = !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
 
@@ -6712,6 +6736,13 @@ done:
 
 err:
     if (needs_close) close( unix_handle );
+    if (type == FD_TYPE_DEVICE && length <= 4096)
+    {
+        unsigned char *b = buffer;
+        WARN("V282RW R post handle=%p status=%08x total=%u bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+             handle, status, total, b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0, b ? b[3] : 0,
+             b ? b[4] : 0, b ? b[5] : 0, b ? b[6] : 0, b ? b[7] : 0);
+    }
     if (status == STATUS_SUCCESS || (status == STATUS_END_OF_FILE && (!async_read || type == FD_TYPE_FILE)))
     {
         set_sync_iosb( io, status, total, options );
@@ -6851,8 +6882,25 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
         goto done;
     }
 
+    if (type == FD_TYPE_DEVICE && length <= 4096)
+    {
+        const unsigned char *b = buffer;
+        WARN("V282RW W pre handle=%p len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+             handle, (unsigned long)length, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    }
+
     if (status == STATUS_BAD_DEVICE_TYPE)
-        return server_write_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+    {
+        const unsigned char *b = buffer;
+        NTSTATUS st;
+        if (length <= 4096)
+            WARN("V282RW W pre handle=%p len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                 handle, (unsigned long)length, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        st = server_write_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+        if (length <= 4096)
+            WARN("V282RW W post handle=%p status=%08x\n", handle, (unsigned)st);
+        return st;
+    }
 
     if (type == FD_TYPE_FILE)
     {
@@ -7013,6 +7061,9 @@ done:
 
 err:
     if (needs_close) close( unix_handle );
+
+    if (type == FD_TYPE_DEVICE && length <= 4096)
+        WARN("V282RW W post handle=%p status=%08x total=%u\n", handle, status, total);
 
     if (type == FD_TYPE_SERIAL && (status == STATUS_SUCCESS || status == STATUS_PENDING))
         set_pending_write( handle );

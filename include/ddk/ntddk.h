@@ -46,6 +46,18 @@ typedef enum _BUS_DATA_TYPE
     MaximumBusDataType
 } BUS_DATA_TYPE, *PBUS_DATA_TYPE;
 
+#define MM_COPY_MEMORY_PHYSICAL 0x1
+#define MM_COPY_MEMORY_VIRTUAL  0x2
+
+typedef struct _MM_COPY_ADDRESS
+{
+    union
+    {
+        void *VirtualAddress;
+        PHYSICAL_ADDRESS PhysicalAddress;
+    } DUMMYUNIONNAME;
+} MM_COPY_ADDRESS, *PMMCOPY_ADDRESS;
+
 typedef struct _CONFIGURATION_INFORMATION
 {
     ULONG DiskCount;
@@ -293,6 +305,7 @@ BOOLEAN   WINAPI KeAreApcsDisabled(void);
 void      WINAPI DECLSPEC_NORETURN KeBugCheck(ULONG);
 NTSTATUS  WINAPI KeExpandKernelStackAndCallout(PEXPAND_STACK_CALLOUT,void*,SIZE_T);
 void      WINAPI KeSetTargetProcessorDpc(PRKDPC,CCHAR);
+NTSTATUS  WINAPI MmCopyMemory(void*,MM_COPY_ADDRESS,SIZE_T,ULONG,SIZE_T*);
 PHYSICAL_MEMORY_RANGE * WINAPI MmGetPhysicalMemoryRanges(void);
 BOOLEAN   WINAPI MmIsAddressValid(void *);
 NTSTATUS  WINAPI PsGetContextThread(PETHREAD,CONTEXT*,KPROCESSOR_MODE);

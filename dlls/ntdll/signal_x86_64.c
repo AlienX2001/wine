@@ -1000,15 +1000,17 @@ void __cdecl NTDLL_longjmp( _JUMP_BUFFER *buf, int retval )
  *           RtlUserThreadStart (NTDLL.@)
  */
 #ifdef __WINE_PE_BUILD
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 __ASM_GLOBAL_FUNC( RtlUserThreadStart,
                    "subq $0x28,%rsp\n\t"
                    ".seh_stackalloc 0x28\n\t"
                    ".seh_endprologue\n\t"
+                   "movq %rcx,%r9\n\t"       /* Windows leaves the entry point in r9 */
                    "movq %rdx,%r8\n\t"
                    "movq %rcx,%rdx\n\t"
                    "xorq %rcx,%rcx\n\t"
-                   "movq " __ASM_NAME( "pBaseThreadInitThunk" ) "(%rip),%r9\n\t"
-                   "call *%r9\n\t"
+                   "movq " __ASM_NAME( "pBaseThreadInitThunk" ) "(%rip),%rax\n\t"
+                   "call *%rax\n\t"
                    "int3\n\t"
                    ".seh_handler " __ASM_NAME("call_unhandled_exception_handler") ", @except" )
 #else
@@ -1031,6 +1033,7 @@ void WINAPI RtlUserThreadStart( PRTL_THREAD_START_ROUTINE entry, void *arg )
  *           signal_start_thread
  */
 extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx );
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 __ASM_GLOBAL_FUNC( signal_start_thread,
                    "movq %rcx,%rbx\n\t"        /* context */
                    /* clear the thread stack */
@@ -1041,11 +1044,41 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
                    "xorl %eax,%eax\n\t"
                    "shrq $3,%rcx\n\t"
                    "rep; stosq\n\t"
-                   /* switch to the initial context */
-                   "leaq -32(%rbx),%rsp\n\t"
+                   /* Match the native LdrInitializeThunk frame at NtContinue. */
+                   "xorl %eax,%eax\n\t"
+                   "movq %rax,-0x48(%rbx)\n\t"
+                   "movq %rax,-0x40(%rbx)\n\t"
+                   "movq %rax,-0x38(%rbx)\n\t"
+                   "movq %rax,-0x30(%rbx)\n\t"
+                   "movq %rax,-0x28(%rbx)\n\t"
+                   "movq %rax,-0x20(%rbx)\n\t"
+                   "movq %rax,-0x18(%rbx)\n\t"
+                   "movq %rax,-0x10(%rbx)\n\t"
+                   "movq %rax,-0x8(%rbx)\n\t"
+                   "movq %rbx,-0x50(%rbx)\n\t"
+                   "leaq " __ASM_NAME("LdrInitializeThunk") "(%rip),%rax\n\t"
+                   "addq $0x18,%rax\n\t"
+                   "leaq " __ASM_NAME("RtlUserThreadStart") "(%rip),%r10\n\t"
+                   "movq %r10,-0x128(%rbx)\n\t"
+                   "leaq -0x128(%rbx),%r8\n\t"
+                   "leaq -0x50(%rbx),%rsp\n\t"
+                   "pushq %rax\n\t"
+                   "xorl %eax,%eax\n\t"
                    "movq %rbx,%rcx\n\t"
                    "movl $1,%edx\n\t"
-                   "call " __ASM_NAME("NtContinue") )
+                   "xorl %ebp,%ebp\n\t"
+                   "xorl %esi,%esi\n\t"
+                   "xorl %edi,%edi\n\t"
+                   "xorl %r9d,%r9d\n\t"
+                   "xorl %r10d,%r10d\n\t"
+                   "movl $0x246,%r11d\n\t"
+                   "xorl %r12d,%r12d\n\t"
+                   "xorl %r13d,%r13d\n\t"
+                   "xorl %r14d,%r14d\n\t"
+                   "xorl %r15d,%r15d\n\t"
+                   "pushq $0x202\n\t"
+                   "popfq\n\t"
+                   "jmp " __ASM_NAME("NtContinue") )
 
 
 /******************************************************************

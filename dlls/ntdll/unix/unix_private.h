@@ -215,7 +215,6 @@ extern BOOL localsystem_sid;
 extern BOOL simulate_writecopy;
 extern long long ram_reporting_bias;
 extern BOOL wine_allocs_2g_limit;
-extern char *release_reserved_memory_low_bound;
 extern BOOL alert_simulate_sched_quantum;
 extern BOOL fsync_simulate_sched_quantum;
 extern BOOL fsync_yield_to_waiters;
@@ -321,6 +320,8 @@ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack );
+extern void working_set_watch_record( void *pc, void *va );
+extern void virtual_enable_working_set_watch(void);
 extern unsigned int virtual_locked_server_call( void *req_ptr );
 extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );

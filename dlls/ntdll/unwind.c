@@ -932,6 +932,7 @@ static ARM64_RUNTIME_FUNCTION *find_function_info_arm64( ULONG_PTR pc, ULONG_PTR
 /**********************************************************************
  *              RtlVirtualUnwind2   (NTDLL.@)
  */
+/* This function has been derived by reversing ntdll.dll using Ghidra. */
 NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
                                    ARM64_RUNTIME_FUNCTION *func, ARM64_NT_CONTEXT *context,
                                    BOOLEAN *mach_frame_unwound, void **handler_data,
@@ -2004,6 +2005,7 @@ static int get_opcode_size( struct opcode op )
     case UWOP_SAVE_XMM128_FAR:
         return 3;
     default:
+        if (op.code > UWOP_PUSH_MACHFRAME) RtlRaiseStatus( STATUS_BAD_FUNCTION_TABLE );
         return 1;
     }
 }
@@ -2250,11 +2252,7 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
         info = (struct UNWIND_INFO *)((char *)base + function->UnwindData);
         handler_data = (union handler_data *)&info->opcodes[(info->count + 1) & ~1];
 
-        if (info->version != 1 && info->version != 2)
-        {
-            FIXME( "unknown unwind info version %u at %p\n", info->version, info );
-            return STATUS_BAD_FUNCTION_TABLE;
-        }
+        /* Check the opcode stream, not just the version field, as native does. */
 
         if (info->frame_reg)
             frame = get_int_reg( context, info->frame_reg ) - info->frame_offset * 16;
@@ -2268,15 +2266,17 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
         else
         {
             prolog_offset = ~0;
-            /* Since Win10 1809 epilogue does not have a special treatment in case of zero opcode count. */
-            if (!chained && info->count && is_inside_epilog( (BYTE *)pc, base, function ))
-            {
-                TRACE("inside epilog.\n");
-                interpret_epilog( (BYTE *)pc, context, ctx_ptr );
-                *frame_ret = info->frame_reg ? context->Rsp - 8 : frame;
-                if (handler_ret) *handler_ret = NULL;
-                return STATUS_SUCCESS;
-            }
+        }
+
+        /* Versions 0 and 1 allow a tail epilog in the prolog; zero opcodes disables epilog scan since Win10 1809. */
+        if (!chained && info->count && (info->version < 2 || prolog_offset == ~0u) &&
+            is_inside_epilog( (BYTE *)pc, base, function ))
+        {
+            TRACE("inside epilog.\n");
+            interpret_epilog( (BYTE *)pc, context, ctx_ptr );
+            *frame_ret = info->frame_reg ? context->Rsp - 8 : frame;
+            if (handler_ret) *handler_ret = NULL;
+            return STATUS_SUCCESS;
         }
 
         for (i = 0; i < info->count; i += get_opcode_size(info->opcodes[i]))
@@ -2338,6 +2338,8 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
                 if (info->version == 2)
                     break; /* nothing to do */
             default:
+                if (info->opcodes[i].code > UWOP_PUSH_MACHFRAME)
+                    RtlRaiseStatus( STATUS_BAD_FUNCTION_TABLE );
                 FIXME( "unknown code %u\n", info->opcodes[i].code );
                 break;
             }

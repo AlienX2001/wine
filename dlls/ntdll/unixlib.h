@@ -93,6 +93,14 @@ struct steamclient_setup_trampolines_params
     HMODULE tgt_mod;
 };
 
+struct fsync_waitqueue_params
+{
+    ULONG count;
+    BOOL alertable;
+    const HANDLE *handles;
+    const LARGE_INTEGER *timeout;
+};
+
 struct debugstr_pc_args
 {
     void *pc;
@@ -124,6 +132,7 @@ enum ntdll_unix_funcs
     unix_steamclient_setup_trampolines,
     unix_debugstr_pc,
     unix_compat_wine_nt_to_unix_file_name,
+    unix_fsync_waitqueue_wait,
 };
 
 extern unixlib_handle_t __wine_unixlib_handle;

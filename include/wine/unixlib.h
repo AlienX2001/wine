@@ -46,6 +46,35 @@ NTSYSAPI const WCHAR *ntdll_get_data_dir(void);
 NTSYSAPI NTSTATUS ntdll_get_dos_file_name( const char *unix_name, WCHAR **dos, UINT disposition );
 NTSYSAPI NTSTATUS ntdll_get_unix_file_name( const WCHAR *dos, char **unix_name, UINT disposition );
 
+#if defined(__linux__) && defined(__x86_64__)
+/* Private NMI transport; the PE entry finishes with ntdll_nmi_complete(). */
+struct ntdll_nmi_thread;
+enum ntdll_nmi_state
+{
+    NTDLL_NMI_IDLE,
+    NTDLL_NMI_ARMING,
+    NTDLL_NMI_PENDING,
+    NTDLL_NMI_RUNNING,
+    NTDLL_NMI_DONE,
+    NTDLL_NMI_CANCELLED,
+    NTDLL_NMI_DEAD
+};
+typedef void (__attribute__((ms_abi)) *ntdll_nmi_entry)( void *, const CONTEXT *, ULONG, ULONG64 );
+NTSYSAPI NTSTATUS ntdll_nmi_register( ntdll_nmi_entry entry, void *context,
+                                     struct ntdll_nmi_thread **thread );
+NTSYSAPI NTSTATUS ntdll_nmi_request( struct ntdll_nmi_thread *thread, ULONG guest_cpu, ULONG64 *sequence );
+NTSYSAPI NTSTATUS ntdll_nmi_query( struct ntdll_nmi_thread *thread, ULONG64 sequence,
+                                  enum ntdll_nmi_state *state, NTSTATUS *result );
+NTSYSAPI NTSTATUS ntdll_nmi_cancel( struct ntdll_nmi_thread *thread, ULONG64 sequence );
+NTSYSAPI NTSTATUS ntdll_nmi_complete( struct ntdll_nmi_thread *thread, ULONG64 sequence,
+                                     NTSTATUS result, CONTEXT *context );
+NTSYSAPI NTSTATUS ntdll_nmi_retire( struct ntdll_nmi_thread *thread );
+/* Nested termination guard; NULL brackets registration or survives retirement. */
+NTSYSAPI NTSTATUS ntdll_nmi_protect_sender( struct ntdll_nmi_thread *thread, BOOL protect );
+NTSYSAPI void ntdll_nmi_thread_exit(void);
+NTSYSAPI BOOLEAN ntdll_nmi_in_dispatch(void);
+#endif
+
 /* exception handling */
 
 #include <setjmp.h>

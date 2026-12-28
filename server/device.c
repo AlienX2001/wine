@@ -887,6 +887,17 @@ void free_kernel_objects( struct object *obj )
     }
 }
 
+int is_device_manager_handle( struct process *process, obj_handle_t handle )
+{
+    struct device_manager *manager;
+
+    if (!(manager = (struct device_manager *)get_handle_obj( process, handle, 0,
+                                                             &device_manager_ops )))
+        return 0;
+    release_object( manager );
+    return 1;
+}
+
 
 /* create a device manager */
 DECL_HANDLER(create_device_manager)

@@ -1285,6 +1285,7 @@ struct cpu_topology_override
 #define SET_PROCESS_INFO_DISABLE_BOOST 0x04
 #define SET_PROCESS_INFO_AFFINITY      0x08
 #define SET_PROCESS_INFO_TOKEN         0x10
+#define SET_PROCESS_INFO_WORKING_SET_WATCH 0x20
 
 
 /* Retrieve information about a thread */
@@ -4364,4 +4365,35 @@ enum fsync_type
 @REQ(fsync_free_shm_idx)
     unsigned int shm_idx;
 @REPLY
+@END
+
+
+/* Open a mapping on behalf of ntoskrnl in a device-manager process.
+ * Keep at the protocol tail so existing request IDs stay unchanged. */
+@REQ(open_kernel_mapping)
+    obj_handle_t manager;       /* device manager authenticating the kernel host */
+    unsigned int access;        /* wanted access rights */
+    unsigned int attributes;    /* object attributes */
+    obj_handle_t rootdir;       /* root directory */
+    VARARG(name,unicode_str);   /* object name */
+@REPLY
+    obj_handle_t handle;        /* handle to the mapping */
+@END
+
+
+
+/* Retrieve working-set-watch initialization state.
+ * Append at the protocol tail to keep existing request IDs compatible. */
+@REQ(get_process_working_set_watch)
+    obj_handle_t handle;           /* process handle */
+@REPLY
+    int          working_set_watch; /* working set watch initialized */
+@END
+
+/* Return a stable unique identity for a section mapping object.
+ * Append at the protocol tail to keep existing request IDs compatible. */
+@REQ(get_mapping_id)
+    obj_handle_t handle;           /* section handle */
+@REPLY
+    unsigned __int64 id;           /* stable unique mapping id */
 @END

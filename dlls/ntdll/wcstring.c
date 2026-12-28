@@ -671,8 +671,9 @@ __msvcrt_long __cdecl wcstol(LPCWSTR s, LPWSTR *end, INT base)
     BOOL negative = FALSE, empty = TRUE;
     LONG ret = 0;
 
-    if (base < 0 || base == 1 || base > 36) return 0;
     if (end) *end = (WCHAR *)s;
+    if (!s) return 0;
+    if (base < 0 || base == 1 || base > 36) return 0;
     while (iswspace(*s)) s++;
 
     if (*s == '-')
@@ -718,8 +719,9 @@ __msvcrt_ulong __cdecl wcstoul(LPCWSTR s, LPWSTR *end, INT base)
     BOOL negative = FALSE, empty = TRUE;
     ULONG ret = 0;
 
-    if (base < 0 || base == 1 || base > 36) return 0;
     if (end) *end = (WCHAR *)s;
+    if (!s) return 0;
+    if (base < 0 || base == 1 || base > 36) return 0;
     while (iswspace(*s)) s++;
 
     if (*s == '-')
@@ -762,8 +764,9 @@ __int64 __cdecl _wcstoi64( const wchar_t *s, wchar_t **end, int base )
     BOOL negative = FALSE, empty = TRUE;
     __int64 ret = 0;
 
-    if (base < 0 || base == 1 || base > 36) return 0;
     if (end) *end = (wchar_t *)s;
+    if (!s) return 0;
+    if (base < 0 || base == 1 || base > 36) return 0;
     while (iswspace(*s)) s++;
 
     if (*s == '-')
@@ -809,8 +812,9 @@ unsigned __int64 __cdecl _wcstoui64( const wchar_t *s, wchar_t **end, int base )
     BOOL negative = FALSE, empty = TRUE;
     unsigned __int64 ret = 0;
 
-    if (base < 0 || base == 1 || base > 36) return 0;
     if (end) *end = (wchar_t *)s;
+    if (!s) return 0;
+    if (base < 0 || base == 1 || base > 36) return 0;
     while (iswspace(*s)) s++;
 
     if (*s == '-')

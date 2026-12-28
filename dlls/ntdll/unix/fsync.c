@@ -743,8 +743,8 @@ static void put_objects( struct fsync *objs, unsigned int count )
         if (objs[i].type) put_object_from_wait( &objs[i] );
 }
 
-NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
-    BOOLEAN wait_any, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+static NTSTATUS wait_objects( DWORD count, const HANDLE *handles, BOOLEAN wait_any,
+                              BOOLEAN alertable, const LARGE_INTEGER *timeout, BOOL defer_apc )
 {
     static const LARGE_INTEGER zero = {0};
 
@@ -1195,6 +1195,9 @@ userapc:
 
     put_objects( objs, count );
 
+    /* Wait queue workers release their snapshot before dispatching user APCs. */
+    if (defer_apc) return STATUS_USER_APC;
+
     /* We have to make a server call anyway to get the APC to execute, so just
      * delegate down to server_wait(). */
     ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
@@ -1206,6 +1209,54 @@ userapc:
     return ret;
 #undef CURRENT_TID
 }
+
+NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles, BOOLEAN wait_any,
+                             BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    return wait_objects( count, handles, wait_any, alertable, timeout, FALSE );
+}
+
+NTSTATUS WINAPI fsync_waitqueue_wait( void *args )
+{
+    const struct fsync_waitqueue_params *params = args;
+    unsigned int i;
+
+    if (!do_fsync()) return STATUS_NOT_IMPLEMENTED;
+    if (!params) return STATUS_SUCCESS;
+    if (!params->count || params->count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
+    for (i = 0; i < params->count; i++)
+        if (is_pseudo_handle( params->handles[i] )) return STATUS_INVALID_HANDLE;
+
+    return wait_objects( params->count, params->handles, TRUE, params->alertable,
+                         params->timeout, TRUE );
+}
+
+#ifdef _WIN64
+NTSTATUS WINAPI wow64_fsync_waitqueue_wait( void *args )
+{
+    const struct
+    {
+        ULONG count;
+        BOOL alertable;
+        ULONG handles;
+        ULONG timeout;
+    } *params32 = args;
+    struct fsync_waitqueue_params params;
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+    const LONG *handles32;
+    unsigned int i;
+
+    if (!params32) return fsync_waitqueue_wait( NULL );
+    params.count = params32->count;
+    params.alertable = params32->alertable;
+    params.handles = handles;
+    params.timeout = ULongToPtr( params32->timeout );
+    if (!params.count || params.count > ARRAY_SIZE(handles)) return STATUS_INVALID_PARAMETER_1;
+    handles32 = ULongToPtr( params32->handles );
+    for (i = 0; i < params.count; i++) handles[i] = LongToHandle( handles32[i] );
+    return fsync_waitqueue_wait( &params );
+}
+#endif
 
 NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
     const LARGE_INTEGER *timeout )
